@@ -115,6 +115,7 @@ fun MainScreen(viewModel: MainViewModel) {
 
             CaptureControlCard(
                 state = state,
+                onSelectPrivilegedMode = viewModel::setPrivilegedCapture,
                 onStartCapture = viewModel::startCapture,
                 onStopCapture = viewModel::stopCapture,
             )
@@ -316,11 +317,14 @@ private fun TargetAppsCard(
 @Composable
 private fun CaptureControlCard(
     state: MainUiState,
+    onSelectPrivilegedMode: (Boolean) -> Unit,
     onStartCapture: () -> Unit,
     onStopCapture: () -> Unit,
 ) {
     val hasSelection = state.targetApps.any { it.isSelected }
+    val modeEditable = !state.isCapturing && !state.isBusyStarting
     val canStart = state.shizukuStatus == ShizukuStatus.READY && hasSelection && !state.isBusyStarting
+    val formatLabel = if (state.allowPrivilegedCapture) "16 kHz · 16-bit Mono" else "48 kHz · 16-bit Stereo"
 
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -342,9 +346,57 @@ private fun CaptureControlCard(
                     fontWeight = FontWeight.SemiBold,
                 )
                 Text(
-                    text = "48 kHz · 16-bit Stereo",
+                    text = formatLabel,
                     style = MaterialTheme.typography.labelSmall,
                     fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (!state.allowPrivilegedCapture) {
+                        Button(
+                            onClick = { onSelectPrivilegedMode(false) },
+                            enabled = modeEditable,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(text = "48 kHz Stereo", fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = { onSelectPrivilegedMode(true) },
+                            enabled = modeEditable,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(text = "16 kHz Privileged", fontSize = 12.sp)
+                        }
+                    } else {
+                        OutlinedButton(
+                            onClick = { onSelectPrivilegedMode(false) },
+                            enabled = modeEditable,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(text = "48 kHz Stereo", fontSize = 12.sp)
+                        }
+                        Button(
+                            onClick = { onSelectPrivilegedMode(true) },
+                            enabled = modeEditable,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(text = "16 kHz Privileged", fontSize = 12.sp)
+                        }
+                    }
+                }
+                Text(
+                    text = if (state.allowPrivilegedCapture) {
+                        "allowPrivilegedPlaybackCapture(true) — Android caps AudioMix at 16 kHz mono."
+                    } else {
+                        "allowPrivilegedPlaybackCapture(false) — full 48 kHz stereo; tests if targets allow loopback."
+                    },
+                    style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }

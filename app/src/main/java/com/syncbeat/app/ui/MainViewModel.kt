@@ -43,6 +43,7 @@ data class MainUiState(
     val userServiceConnected: Boolean = false,
     val isBusyStarting: Boolean = false,
     val isCapturing: Boolean = false,
+    val allowPrivilegedCapture: Boolean = false,
     val statusSummary: String = "Idle",
     val targetApps: List<TargetAppState> = emptyList(),
     val rmsAmplitude: Double = 0.0,
@@ -308,6 +309,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setPrivilegedCapture(enabled: Boolean) {
+        if (_uiState.value.isCapturing || _uiState.value.isBusyStarting) return
+        _uiState.update { it.copy(allowPrivilegedCapture = enabled) }
+        val mode = if (enabled) "16 kHz mono (privileged=true)" else "48 kHz stereo (privileged=false)"
+        appendAppLog("Capture mode set to $mode")
+    }
+
     fun startCapture() {
         val state = _uiState.value
         if (state.shizukuStatus != ShizukuStatus.READY) {
@@ -363,16 +371,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(isBusyStarting = false, statusSummary = "Service unavailable") }
             return
         }
-        val packages = _uiState.value.targetApps
+        val state = _uiState.value
+        val packages = state.targetApps
             .filter { it.isSelected }
             .map { it.packageName }
             .toTypedArray()
-        appendAppLog("Invoking startCapture(${packages.joinToString()})")
-        _uiState.update { it.copy(statusSummary = "Registering AudioPolicy...") }
+        val privileged = state.allowPrivilegedCapture
+        val modeLabel = if (privileged) "16 kHz mono (privileged=true)" else "48 kHz stereo (privileged=false)"
+        appendAppLog("Invoking startCapture(${packages.joinToString()}, mode=$modeLabel)")
+        _uiState.update { it.copy(statusSummary = "Registering AudioPolicy ($modeLabel)...") }
 
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                service.startCapture(packages, captureCallback)
+                service.startCapture(packages, privileged, captureCallback)
             } catch (t: Throwable) {
                 appendAppLog("ERROR calling startCapture:\n${Log.getStackTraceString(t)}")
                 _uiState.update {
@@ -434,6 +445,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             appendLine("Build: ${Build.DISPLAY}")
             appendLine("Shizuku: ${s.shizukuStatus.label} (uid=${s.shizukuUid ?: "n/a"}, userService=${s.userServiceConnected})")
             appendLine("Targets: $targets")
+            val modeLine = if (s.allowPrivilegedCapture) {
+                "16 kHz mono (allowPrivilegedPlaybackCapture=true)"
+            } else {
+                "48 kHz stereo (allowPrivilegedPlaybackCapture=false)"
+            }
+            appendLine("Mode: $modeLine")
             appendLine(
                 String.format(
                     Locale.US,

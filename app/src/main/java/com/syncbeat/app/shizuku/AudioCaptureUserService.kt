@@ -79,7 +79,11 @@ class AudioCaptureUserService : IAudioCaptureService.Stub {
         }
     }
 
-    override fun startCapture(packageNames: Array<out String>?, callback: IAudioCaptureCallback?) {
+    override fun startCapture(
+        packageNames: Array<out String>?,
+        allowPrivilegedCapture: Boolean,
+        callback: IAudioCaptureCallback?,
+    ) {
         if (callback == null) {
             Log.w(TAG, "startCapture called with null callback")
             return
@@ -89,6 +93,11 @@ class AudioCaptureUserService : IAudioCaptureService.Stub {
             ?.filter { it.isNotEmpty() }
             ?.distinct()
             .orEmpty()
+
+        val sampleRate = if (allowPrivilegedCapture) PRIVILEGED_SAMPLE_RATE else STANDARD_SAMPLE_RATE
+        val channelMask = if (allowPrivilegedCapture) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
+        val channelCount = if (allowPrivilegedCapture) 1 else 2
+        val chunkFrames = if (allowPrivilegedCapture) PRIVILEGED_CHUNK_FRAMES else STANDARD_CHUNK_FRAMES
 
         // Ensure any prior session is cleanly torn down before starting a new one.
         stopCaptureInternal(reason = "Restarting capture", notifyClient = false)
@@ -137,6 +146,9 @@ class AudioCaptureUserService : IAudioCaptureService.Stub {
             val (createdPolicy, createdMix) = buildAndRegisterPolicy(
                 shellContext = shellContext,
                 targetUids = resolvedUids,
+                allowPrivilegedCapture = allowPrivilegedCapture,
+                sampleRate = sampleRate,
+                channelMask = channelMask,
                 callback = callback,
             )
             policy = createdPolicy
@@ -160,7 +172,7 @@ class AudioCaptureUserService : IAudioCaptureService.Stub {
             }
 
             val reader = Thread(
-                { runCaptureLoop(currentSessionId, record, callback) },
+                { runCaptureLoop(currentSessionId, record, channelCount, chunkFrames, callback) },
                 "SyncBeatCaptureThread",
             )
             synchronized(lock) {
@@ -168,7 +180,8 @@ class AudioCaptureUserService : IAudioCaptureService.Stub {
             }
             reader.start()
 
-            val summary = "Capturing ${resolvedUids.size} app(s) @ ${SAMPLE_RATE}Hz 16-bit stereo"
+            val modeLabel = if (allowPrivilegedCapture) "16 kHz mono (privileged)" else "48 kHz stereo (standard)"
+            val summary = "Capturing ${resolvedUids.size} app(s) @ $modeLabel"
             emitLog(callback, "Capture started: $summary")
             emitState(callback, true, summary)
         } catch (t: Throwable) {
@@ -283,6 +296,9 @@ class AudioCaptureUserService : IAudioCaptureService.Stub {
     private fun buildAndRegisterPolicy(
         shellContext: Context,
         targetUids: List<Pair<String, Int>>,
+        allowPrivilegedCapture: Boolean,
+        sampleRate: Int,
+        channelMask: Int,
         callback: IAudioCaptureCallback,
     ): Pair<Any, Any> {
         val intType = Int::class.javaPrimitiveType!!
@@ -327,18 +343,25 @@ class AudioCaptureUserService : IAudioCaptureService.Stub {
         emitLog(callback, "  + addMixRule(RULE_MATCH_ATTRIBUTE_USAGE, USAGE_MEDIA)")
 
         ruleBuilderClass.getMethod("allowPrivilegedPlaybackCapture", boolType)
-            .invoke(ruleBuilder, true)
-        emitLog(callback, "  + allowPrivilegedPlaybackCapture(true)")
+            .invoke(ruleBuilder, allowPrivilegedCapture)
+        emitLog(callback, "  + allowPrivilegedPlaybackCapture($allowPrivilegedCapture)")
 
         val rule = ruleBuilderClass.getMethod("build").invoke(ruleBuilder)
             ?: error("AudioMixingRule.Builder.build() returned null")
-        emitLog(callback, "Built AudioMixingRule: $rule")
+        val ruleFormatted = safe {
+            ruleClass.getMethod("toFormattedString").invoke(rule)
+        }
+        emitLog(callback, "Built AudioMixingRule: $rule formatted=$ruleFormatted")
 
-        emitLog(callback, "Step 3: Building AudioMix (ROUTE_FLAG_LOOP_BACK only)")
+        val maskName = if (channelMask == AudioFormat.CHANNEL_OUT_MONO) "CHANNEL_OUT_MONO" else "CHANNEL_OUT_STEREO"
+        emitLog(
+            callback,
+            "Step 3: Building AudioMix (ROUTE_FLAG_LOOP_BACK only, ${sampleRate}Hz $maskName PCM_16BIT)",
+        )
         val mixFormat = AudioFormat.Builder()
             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-            .setSampleRate(SAMPLE_RATE)
-            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+            .setSampleRate(sampleRate)
+            .setChannelMask(channelMask)
             .build()
         val mixBuilder = mixBuilderClass.getConstructor(ruleClass).newInstance(rule)
         mixBuilderClass.getMethod("setFormat", AudioFormat::class.java).invoke(mixBuilder, mixFormat)
@@ -460,6 +483,8 @@ class AudioCaptureUserService : IAudioCaptureService.Stub {
     private fun runCaptureLoop(
         loopSessionId: Long,
         record: AudioRecord,
+        channelCount: Int,
+        chunkFrames: Int,
         callback: IAudioCaptureCallback,
     ) {
         try {
@@ -468,7 +493,7 @@ class AudioCaptureUserService : IAudioCaptureService.Stub {
             emitLog(callback, "WARN: Could not raise thread priority: ${t.message}")
         }
 
-        val buffer = ShortArray(SAMPLES_PER_CHUNK)
+        val buffer = ShortArray(chunkFrames * channelCount)
         val startedNs = SystemClock.elapsedRealtimeNanos()
         var lastTelemetryNs = 0L
         var lastSummaryLogNs = startedNs
@@ -487,29 +512,28 @@ class AudioCaptureUserService : IAudioCaptureService.Stub {
                 }
                 if (readSamples == 0) continue
 
-                val framesRead = readSamples / CHANNEL_COUNT
+                val framesRead = readSamples / channelCount
                 var sumSquares = 0.0
                 for (frameIdx in 0 until framesRead) {
-                    val sampleIdx = frameIdx * CHANNEL_COUNT
-                    val left = buffer[sampleIdx].toInt()
-                    val right = buffer[sampleIdx + 1].toInt()
-                    if (left != 0 || right != 0) {
+                    val sampleIdx = frameIdx * channelCount
+                    var frameHasSignal = false
+                    for (ch in 0 until channelCount) {
+                        val sample = buffer[sampleIdx + ch].toInt()
+                        if (sample != 0) frameHasSignal = true
+                        val sampleAbs = abs(sample)
+                        if (sampleAbs > intervalPeak) intervalPeak = sampleAbs
+                        val norm = sample / FULL_SCALE
+                        sumSquares += norm * norm
+                    }
+                    if (frameHasSignal) {
                         nonZeroFrames += 1L
                     }
-                    val leftAbs = abs(left)
-                    val rightAbs = abs(right)
-                    if (leftAbs > intervalPeak) intervalPeak = leftAbs
-                    if (rightAbs > intervalPeak) intervalPeak = rightAbs
-
-                    val normL = left / FULL_SCALE
-                    val normR = right / FULL_SCALE
-                    sumSquares += (normL * normL) + (normR * normR)
                 }
                 totalFrames += framesRead
 
                 val nowNs = SystemClock.elapsedRealtimeNanos()
                 if (nowNs - lastTelemetryNs >= TELEMETRY_INTERVAL_NS) {
-                    val sampleCount = max(framesRead * CHANNEL_COUNT, 1)
+                    val sampleCount = max(framesRead * channelCount, 1)
                     val rms = sqrt(sumSquares / sampleCount)
                     val rmsDb = max(20.0 * log10(max(rms, 1e-6)), DB_FLOOR)
                     val elapsedMs = (nowNs - startedNs) / 1_000_000L
@@ -787,10 +811,10 @@ class AudioCaptureUserService : IAudioCaptureService.Stub {
         const val TAG = "SyncBeatUserSvc"
         const val POLICY_PKG = "android.media.audiopolicy."
         const val SHELL_PACKAGE = "com.android.shell"
-        const val SAMPLE_RATE = 48_000
-        const val CHANNEL_COUNT = 2
-        const val CHUNK_FRAMES = 240 // 5 ms @ 48 kHz (960 bytes PCM16 stereo)
-        const val SAMPLES_PER_CHUNK = CHUNK_FRAMES * CHANNEL_COUNT
+        const val STANDARD_SAMPLE_RATE = 48_000
+        const val STANDARD_CHUNK_FRAMES = 240 // 5 ms @ 48 kHz stereo (960 bytes)
+        const val PRIVILEGED_SAMPLE_RATE = 16_000
+        const val PRIVILEGED_CHUNK_FRAMES = 80 // 5 ms @ 16 kHz mono (160 bytes)
         const val FULL_SCALE = 32768.0
         const val DB_FLOOR = -96.0
         const val TELEMETRY_INTERVAL_NS = 50_000_000L
