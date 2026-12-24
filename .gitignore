@@ -1,0 +1,19 @@
+# Gradle & build outputs
+.gradle/
+build/
+app/build/
+*.apk
+*.aab
+*.ap_
+*.dex
+SyncBeat-debug.apk
+
+# Local machine config
+local.properties
+.DS_Store
+
+# IDE files
+.idea/
+*.iml
+.vscode/
+*.log
