@@ -10,6 +10,7 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
+import android.os.Binder
 import android.os.Build
 import android.os.IBinder
 import android.os.Process
@@ -141,8 +142,14 @@ class AudioCaptureUserService : IAudioCaptureService.Stub {
         val shellContext = buildShellContext(callback)
         var policy: Any? = null
         var record: AudioRecord? = null
+        val callingUidBefore = Binder.getCallingUid()
+        val callingToken = Binder.clearCallingIdentity()
 
         try {
+            emitLog(
+                callback,
+                "Cleared Binder calling identity (was uid=$callingUidBefore, now uid=${Binder.getCallingUid()}, self=${Process.myUid()})",
+            )
             val (createdPolicy, createdMix) = buildAndRegisterPolicy(
                 shellContext = shellContext,
                 targetUids = resolvedUids,
@@ -158,21 +165,25 @@ class AudioCaptureUserService : IAudioCaptureService.Stub {
                     throw IllegalStateException("Session superseded during AudioPolicy registration")
                 }
                 activePolicy = createdPolicy
+                policy = null // Ownership transferred to activePolicy.
             }
 
             adoptShellIdentity(shellContext, callback)
-            record = createAndStartRecordSink(createdPolicy, createdMix, callback)
+            record = createAndStartRecordSink(shellContext, createdPolicy, createdMix, callback)
 
             synchronized(lock) {
                 if (sessionId != currentSessionId) {
                     throw IllegalStateException("Session superseded while opening AudioRecord sink")
                 }
                 activeRecord = record
+                record = null // Ownership transferred to activeRecord.
                 running.set(true)
             }
 
+            val readerRecord = synchronized(lock) { activeRecord }
+                ?: error("activeRecord missing after initialization")
             val reader = Thread(
-                { runCaptureLoop(currentSessionId, record, channelCount, chunkFrames, callback) },
+                { runCaptureLoop(currentSessionId, readerRecord, channelCount, chunkFrames, callback) },
                 "SyncBeatCaptureThread",
             )
             synchronized(lock) {
@@ -191,20 +202,27 @@ class AudioCaptureUserService : IAudioCaptureService.Stub {
                 "ERROR during AudioPolicy setup:\n${Log.getStackTraceString(root)}",
             )
             if (record != null) {
-                releaseRecordSafely(record, callback)
+                releaseRecordSafely(record!!, callback)
             }
             if (policy != null) {
-                unregisterPolicySafely(policy, shellContext, callback)
+                unregisterPolicySafely(policy!!, shellContext, callback)
             }
             stopCaptureInternal(
                 reason = "Setup failed: ${root.javaClass.simpleName}: ${root.message}",
                 notifyClient = true,
             )
+        } finally {
+            Binder.restoreCallingIdentity(callingToken)
         }
     }
 
     override fun stopCapture() {
-        stopCaptureInternal(reason = "Stop requested by app", notifyClient = true)
+        val token = Binder.clearCallingIdentity()
+        try {
+            stopCaptureInternal(reason = "Stop requested by app", notifyClient = true)
+        } finally {
+            Binder.restoreCallingIdentity(token)
+        }
     }
 
     override fun isCapturing(): Boolean = running.get()
@@ -448,16 +466,41 @@ class AudioCaptureUserService : IAudioCaptureService.Stub {
     }
 
     private fun createAndStartRecordSink(
+        shellContext: Context,
         policy: Any,
         mix: Any,
         callback: IAudioCaptureCallback,
     ): AudioRecord {
-        emitLog(callback, "Step 7: Calling AudioPolicy.createAudioRecordSink(mix)")
+        val policyClass = policy.javaClass
         val mixClass = Class.forName("${POLICY_PKG}AudioMix")
-        val record = policy.javaClass
+        val policyStatus = safe {
+            policyClass.getDeclaredField("mStatus").apply { isAccessible = true }.get(policy)
+        }
+        val regId = safe {
+            policyClass.getDeclaredField("mRegistrationId").apply { isAccessible = true }.get(policy)
+        }
+        val mixState = safe {
+            mixClass.getMethod("getMixState").invoke(mix)
+        }
+        val modifyPerm = safe {
+            shellContext.checkCallingOrSelfPermission("android.permission.MODIFY_AUDIO_ROUTING")
+        }
+        val capturePerm = safe {
+            shellContext.checkCallingOrSelfPermission("android.permission.CAPTURE_AUDIO_OUTPUT")
+        }
+        emitLog(
+            callback,
+            "Step 7: Calling AudioPolicy.createAudioRecordSink(mix) " +
+                "[callingUid=${Binder.getCallingUid()} mStatus=$policyStatus regId=$regId mixState=$mixState " +
+                "MODIFY_AUDIO_ROUTING=$modifyPerm CAPTURE_AUDIO_OUTPUT=$capturePerm]",
+        )
+        val record = policyClass
             .getMethod("createAudioRecordSink", mixClass)
             .invoke(policy, mix) as? AudioRecord
-            ?: error("createAudioRecordSink returned null")
+            ?: error(
+                "createAudioRecordSink returned null " +
+                    "(callingUid=${Binder.getCallingUid()}, mStatus=$policyStatus, regId=$regId, MODIFY_AUDIO_ROUTING=$modifyPerm)",
+            )
 
         emitLog(
             callback,
