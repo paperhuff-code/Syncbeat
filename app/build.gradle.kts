@@ -7,13 +7,35 @@ plugins {
 android {
     namespace = "com.syncbeat.app"
     compileSdk = 35
+    ndkVersion = "27.2.12479018"
 
     defaultConfig {
         applicationId = "com.syncbeat.app"
         minSdk = 33
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.1.2"
+        versionCode = 4
+        versionName = "0.2.0"
+
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
+
+        externalNativeBuild {
+            cmake {
+                arguments(
+                    "-DANDROID_STL=c++_shared",
+                    "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",
+                )
+                cppFlags("-std=c++17", "-O2", "-Wall", "-Wextra")
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
     }
 
     buildTypes {
@@ -42,6 +64,7 @@ android {
         compose = true
         aidl = true
         buildConfig = true
+        prefab = true
     }
 
     packaging {
@@ -70,4 +93,7 @@ dependencies {
     implementation(libs.shizuku.api)
     implementation(libs.shizuku.provider)
     implementation(libs.hiddenapibypass)
+
+    // Google Oboe C++ low-latency audio (Google Maven Prefab)
+    implementation(libs.google.oboe)
 }

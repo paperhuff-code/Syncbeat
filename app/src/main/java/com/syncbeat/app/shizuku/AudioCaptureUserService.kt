@@ -13,24 +13,23 @@ import android.media.AudioRecord
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
+import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import org.lsposed.hiddenapibypass.HiddenApiBypass
+import java.io.FileOutputStream
+import java.io.IOException
 import java.lang.reflect.InvocationTargetException
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.math.abs
-import kotlin.math.log10
-import kotlin.math.max
-import kotlin.math.sqrt
 import kotlin.system.exitProcess
 
 /**
  * Shizuku UserService running as com.android.shell (UID 2000).
  *
- * Registers a hidden AudioPolicy with ROUTE_FLAG_LOOP_BACK ONLY and captures
- * 48 kHz / 16-bit stereo PCM via AudioPolicy.createAudioRecordSink(mix).
+ * Registers a hidden AudioPolicy with ROUTE_FLAG_LOOP_BACK ONLY and streams
+ * 48 kHz / 16-bit stereo PCM chunks (240 frames / 960 bytes) into the provided pipe.
  */
 @SuppressLint("PrivateApi", "DiscouragedPrivateApi", "SoonBlockedPrivateApi")
 class AudioCaptureUserService : IAudioCaptureService.Stub {
@@ -45,6 +44,7 @@ class AudioCaptureUserService : IAudioCaptureService.Stub {
     private var activeDeathRecipient: IBinder.DeathRecipient? = null
     private var activePolicy: Any? = null
     private var activeRecord: AudioRecord? = null
+    private var activeWritePfd: ParcelFileDescriptor? = null
     private var captureThread: Thread? = null
     private var sessionId: Long = 0L
 
@@ -82,137 +82,150 @@ class AudioCaptureUserService : IAudioCaptureService.Stub {
 
     override fun startCapture(
         packageNames: Array<out String>?,
-        allowPrivilegedCapture: Boolean,
+        pcmWriteFd: ParcelFileDescriptor?,
         callback: IAudioCaptureCallback?,
     ) {
-        if (callback == null) {
-            Log.w(TAG, "startCapture called with null callback")
-            return
-        }
-        val requestedPackages = packageNames
-            ?.map { it.trim() }
-            ?.filter { it.isNotEmpty() }
-            ?.distinct()
-            .orEmpty()
-
-        val sampleRate = if (allowPrivilegedCapture) PRIVILEGED_SAMPLE_RATE else STANDARD_SAMPLE_RATE
-        val channelMask = if (allowPrivilegedCapture) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
-        val channelCount = if (allowPrivilegedCapture) 1 else 2
-        val chunkFrames = if (allowPrivilegedCapture) PRIVILEGED_CHUNK_FRAMES else STANDARD_CHUNK_FRAMES
-
-        // Ensure any prior session is cleanly torn down before starting a new one.
-        stopCaptureInternal(reason = "Restarting capture", notifyClient = false)
-        replayStartupLogs(callback)
-
-        if (requestedPackages.isEmpty()) {
-            emitLog(callback, "ERROR: No target packages selected.")
-            emitState(callback, false, "No target apps selected")
-            return
-        }
-
-        val currentSessionId: Long
-        val deathRecipient = IBinder.DeathRecipient {
-            Log.w(TAG, "Client callback binder died; tearing down AudioPolicy immediately")
-            stopCaptureInternal(reason = "Client binder died", notifyClient = false)
-        }
-
-        synchronized(lock) {
-            sessionId += 1L
-            currentSessionId = sessionId
-            activeCallback = callback
-            activeDeathRecipient = deathRecipient
-        }
-
+        var unownedWritePfd: ParcelFileDescriptor? = pcmWriteFd
         try {
-            callback.asBinder().linkToDeath(deathRecipient, 0)
-            emitLog(callback, "Linked IBinder.DeathRecipient to client callback")
-        } catch (t: Throwable) {
-            emitLog(callback, "ERROR: linkToDeath failed:\n${Log.getStackTraceString(t)}")
-            stopCaptureInternal(reason = "Client binder already dead", notifyClient = false)
-            return
-        }
+            if (callback == null) {
+                Log.w(TAG, "startCapture called with null callback")
+                return
+            }
+            if (unownedWritePfd == null) {
+                emitLog(callback, "ERROR: startCapture called with null pcmWriteFd")
+                emitState(callback, false, "Missing PCM pipe fd")
+                return
+            }
 
-        val resolvedUids = resolvePackageUids(requestedPackages, callback)
-        if (resolvedUids.isEmpty()) {
-            emitLog(callback, "ERROR: Zero target UIDs resolved; aborting AudioPolicy setup.")
-            stopCaptureInternal(reason = "No installed target UIDs resolved", notifyClient = true)
-            return
-        }
+            val requestedPackages = packageNames
+                ?.map { it.trim() }
+                ?.filter { it.isNotEmpty() }
+                ?.distinct()
+                .orEmpty()
 
-        val shellContext = buildShellContext(callback)
-        var policy: Any? = null
-        var record: AudioRecord? = null
-        val callingUidBefore = Binder.getCallingUid()
-        val callingToken = Binder.clearCallingIdentity()
+            // Ensure any prior session is cleanly torn down before adopting the new pipe fd.
+            stopCaptureInternal(reason = "Restarting capture", notifyClient = false)
+            replayStartupLogs(callback)
 
-        try {
-            emitLog(
-                callback,
-                "Cleared Binder calling identity (was uid=$callingUidBefore, now uid=${Binder.getCallingUid()}, self=${Process.myUid()})",
-            )
-            val (createdPolicy, createdMix) = buildAndRegisterPolicy(
-                shellContext = shellContext,
-                targetUids = resolvedUids,
-                allowPrivilegedCapture = allowPrivilegedCapture,
-                sampleRate = sampleRate,
-                channelMask = channelMask,
-                callback = callback,
-            )
-            policy = createdPolicy
+            if (requestedPackages.isEmpty()) {
+                emitLog(callback, "ERROR: No target packages selected.")
+                emitState(callback, false, "No target apps selected")
+                return
+            }
+
+            val currentSessionId: Long
+            val deathRecipient = IBinder.DeathRecipient {
+                Log.w(TAG, "Client callback binder died; tearing down AudioPolicy immediately")
+                stopCaptureInternal(reason = "Client binder died", notifyClient = false)
+            }
 
             synchronized(lock) {
-                if (sessionId != currentSessionId) {
-                    throw IllegalStateException("Session superseded during AudioPolicy registration")
+                sessionId += 1L
+                currentSessionId = sessionId
+                activeCallback = callback
+                activeDeathRecipient = deathRecipient
+                activeWritePfd = unownedWritePfd
+                unownedWritePfd = null // Ownership transferred to activeWritePfd.
+            }
+
+            try {
+                callback.asBinder().linkToDeath(deathRecipient, 0)
+                emitLog(callback, "Linked IBinder.DeathRecipient to client callback")
+            } catch (t: Throwable) {
+                emitLog(callback, "ERROR: linkToDeath failed:\n${Log.getStackTraceString(t)}")
+                stopCaptureInternal(reason = "Client binder already dead", notifyClient = false)
+                return
+            }
+
+            val resolvedUids = resolvePackageUids(requestedPackages, callback)
+            if (resolvedUids.isEmpty()) {
+                emitLog(callback, "ERROR: Zero target UIDs resolved; aborting AudioPolicy setup.")
+                stopCaptureInternal(reason = "No installed target UIDs resolved", notifyClient = true)
+                return
+            }
+
+            val shellContext = buildShellContext(callback)
+            var policy: Any? = null
+            var record: AudioRecord? = null
+            val callingUidBefore = Binder.getCallingUid()
+            val callingToken = Binder.clearCallingIdentity()
+
+            try {
+                emitLog(
+                    callback,
+                    "Cleared Binder calling identity (was uid=$callingUidBefore, now uid=${Binder.getCallingUid()}, self=${Process.myUid()})",
+                )
+                val (createdPolicy, createdMix) = buildAndRegisterPolicy(
+                    shellContext = shellContext,
+                    targetUids = resolvedUids,
+                    callback = callback,
+                )
+                policy = createdPolicy
+
+                synchronized(lock) {
+                    if (sessionId != currentSessionId) {
+                        throw IllegalStateException("Session superseded during AudioPolicy registration")
+                    }
+                    activePolicy = createdPolicy
+                    policy = null // Ownership transferred to activePolicy.
                 }
-                activePolicy = createdPolicy
-                policy = null // Ownership transferred to activePolicy.
-            }
 
-            adoptShellIdentity(shellContext, callback)
-            record = createAndStartRecordSink(shellContext, createdPolicy, createdMix, callback)
+                adoptShellIdentity(shellContext, callback)
+                record = createAndStartRecordSink(shellContext, createdPolicy, createdMix, callback)
 
-            synchronized(lock) {
-                if (sessionId != currentSessionId) {
-                    throw IllegalStateException("Session superseded while opening AudioRecord sink")
+                val readerWritePfd: ParcelFileDescriptor
+                synchronized(lock) {
+                    if (sessionId != currentSessionId) {
+                        throw IllegalStateException("Session superseded while opening AudioRecord sink")
+                    }
+                    activeRecord = record
+                    record = null // Ownership transferred to activeRecord.
+                    readerWritePfd = activeWritePfd
+                        ?: throw IllegalStateException("activeWritePfd missing after initialization")
+                    running.set(true)
                 }
-                activeRecord = record
-                record = null // Ownership transferred to activeRecord.
-                running.set(true)
-            }
 
-            val readerRecord = synchronized(lock) { activeRecord }
-                ?: error("activeRecord missing after initialization")
-            val reader = Thread(
-                { runCaptureLoop(currentSessionId, readerRecord, channelCount, chunkFrames, callback) },
-                "SyncBeatCaptureThread",
-            )
-            synchronized(lock) {
-                captureThread = reader
+                val readerRecord = synchronized(lock) { activeRecord }
+                    ?: error("activeRecord missing after initialization")
+                val reader = Thread(
+                    { runCaptureLoop(currentSessionId, readerRecord, readerWritePfd, callback) },
+                    "SyncBeatCaptureThread",
+                )
+                synchronized(lock) {
+                    if (sessionId == currentSessionId) {
+                        captureThread = reader
+                    }
+                }
+                if (synchronized(lock) { sessionId == currentSessionId }) {
+                    reader.start()
+                    val summary = "Capturing ${resolvedUids.size} app(s) @ 48 kHz stereo -> pipe"
+                    emitLog(callback, "Capture started: $summary")
+                    emitState(callback, true, summary)
+                }
+            } catch (t: Throwable) {
+                val root = unwrapReflection(t)
+                emitLog(
+                    callback,
+                    "ERROR during AudioPolicy setup:\n${Log.getStackTraceString(root)}",
+                )
+                if (record != null) {
+                    stopRecordSafely(record!!, callback)
+                    releaseRecordSafely(record!!, callback)
+                }
+                if (policy != null) {
+                    unregisterPolicySafely(policy!!, shellContext, callback)
+                }
+                stopCaptureInternal(
+                    reason = "Setup failed: ${root.javaClass.simpleName}: ${root.message}",
+                    notifyClient = true,
+                )
+            } finally {
+                Binder.restoreCallingIdentity(callingToken)
             }
-            reader.start()
-
-            val modeLabel = if (allowPrivilegedCapture) "16 kHz mono (privileged)" else "48 kHz stereo (standard)"
-            val summary = "Capturing ${resolvedUids.size} app(s) @ $modeLabel"
-            emitLog(callback, "Capture started: $summary")
-            emitState(callback, true, summary)
-        } catch (t: Throwable) {
-            val root = unwrapReflection(t)
-            emitLog(
-                callback,
-                "ERROR during AudioPolicy setup:\n${Log.getStackTraceString(root)}",
-            )
-            if (record != null) {
-                releaseRecordSafely(record!!, callback)
-            }
-            if (policy != null) {
-                unregisterPolicySafely(policy!!, shellContext, callback)
-            }
-            stopCaptureInternal(
-                reason = "Setup failed: ${root.javaClass.simpleName}: ${root.message}",
-                notifyClient = true,
-            )
         } finally {
-            Binder.restoreCallingIdentity(callingToken)
+            if (unownedWritePfd != null) {
+                closeWritePfdSafely(unownedWritePfd!!, null)
+            }
         }
     }
 
@@ -314,9 +327,6 @@ class AudioCaptureUserService : IAudioCaptureService.Stub {
     private fun buildAndRegisterPolicy(
         shellContext: Context,
         targetUids: List<Pair<String, Int>>,
-        allowPrivilegedCapture: Boolean,
-        sampleRate: Int,
-        channelMask: Int,
         callback: IAudioCaptureCallback,
     ): Pair<Any, Any> {
         val intType = Int::class.javaPrimitiveType!!
@@ -361,8 +371,8 @@ class AudioCaptureUserService : IAudioCaptureService.Stub {
         emitLog(callback, "  + addMixRule(RULE_MATCH_ATTRIBUTE_USAGE, USAGE_MEDIA)")
 
         ruleBuilderClass.getMethod("allowPrivilegedPlaybackCapture", boolType)
-            .invoke(ruleBuilder, allowPrivilegedCapture)
-        emitLog(callback, "  + allowPrivilegedPlaybackCapture($allowPrivilegedCapture)")
+            .invoke(ruleBuilder, false)
+        emitLog(callback, "  + allowPrivilegedPlaybackCapture(false)")
 
         val rule = ruleBuilderClass.getMethod("build").invoke(ruleBuilder)
             ?: error("AudioMixingRule.Builder.build() returned null")
@@ -371,15 +381,14 @@ class AudioCaptureUserService : IAudioCaptureService.Stub {
         }
         emitLog(callback, "Built AudioMixingRule: $rule formatted=$ruleFormatted")
 
-        val maskName = if (channelMask == AudioFormat.CHANNEL_OUT_MONO) "CHANNEL_OUT_MONO" else "CHANNEL_OUT_STEREO"
         emitLog(
             callback,
-            "Step 3: Building AudioMix (ROUTE_FLAG_LOOP_BACK only, ${sampleRate}Hz $maskName PCM_16BIT)",
+            "Step 3: Building AudioMix (ROUTE_FLAG_LOOP_BACK only, ${SAMPLE_RATE}Hz CHANNEL_OUT_STEREO PCM_16BIT)",
         )
         val mixFormat = AudioFormat.Builder()
             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-            .setSampleRate(sampleRate)
-            .setChannelMask(channelMask)
+            .setSampleRate(SAMPLE_RATE)
+            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
             .build()
         val mixBuilder = mixBuilderClass.getConstructor(ruleClass).newInstance(rule)
         mixBuilderClass.getMethod("setFormat", AudioFormat::class.java).invoke(mixBuilder, mixFormat)
@@ -517,6 +526,7 @@ class AudioCaptureUserService : IAudioCaptureService.Stub {
         record.startRecording()
         emitLog(callback, "AudioRecord recordingState=${record.recordingState}")
         if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+            stopRecordSafely(record, callback)
             releaseRecordSafely(record, callback)
             error("AudioRecord did not enter RECORDSTATE_RECORDING (state=${record.recordingState})")
         }
@@ -526,8 +536,7 @@ class AudioCaptureUserService : IAudioCaptureService.Stub {
     private fun runCaptureLoop(
         loopSessionId: Long,
         record: AudioRecord,
-        channelCount: Int,
-        chunkFrames: Int,
+        writePfd: ParcelFileDescriptor,
         callback: IAudioCaptureCallback,
     ) {
         try {
@@ -536,82 +545,69 @@ class AudioCaptureUserService : IAudioCaptureService.Stub {
             emitLog(callback, "WARN: Could not raise thread priority: ${t.message}")
         }
 
-        val buffer = ShortArray(chunkFrames * channelCount)
+        val buffer = ByteArray(CHUNK_BYTES)
+        // Do not close outputStream here; stopCaptureInternal owns closing writePfd once after join.
+        val outputStream = FileOutputStream(writePfd.fileDescriptor)
         val startedNs = SystemClock.elapsedRealtimeNanos()
-        var lastTelemetryNs = 0L
         var lastSummaryLogNs = startedNs
-        var totalFrames = 0L
-        var nonZeroFrames = 0L
-        var intervalPeak = 0
+        var totalChunks = 0L
+        var totalBytes = 0L
+        var stopReason = "Capture loop exited"
 
         try {
             while (running.get() && !Thread.currentThread().isInterrupted) {
                 val active = synchronized(lock) { sessionId == loopSessionId }
                 if (!active) break
-                val readSamples = record.read(buffer, 0, buffer.size, AudioRecord.READ_BLOCKING)
-                if (readSamples < 0) {
-                    emitLog(callback, "ERROR: AudioRecord.read returned error code $readSamples")
+
+                val bytesRead = record.read(buffer, 0, buffer.size, AudioRecord.READ_BLOCKING)
+                if (bytesRead < 0) {
+                    if (running.get()) {
+                        emitLog(callback, "ERROR: AudioRecord.read returned error code $bytesRead")
+                        stopReason = "AudioRecord read error $bytesRead"
+                    }
                     break
                 }
-                if (readSamples == 0) continue
-
-                val framesRead = readSamples / channelCount
-                var sumSquares = 0.0
-                for (frameIdx in 0 until framesRead) {
-                    val sampleIdx = frameIdx * channelCount
-                    var frameHasSignal = false
-                    for (ch in 0 until channelCount) {
-                        val sample = buffer[sampleIdx + ch].toInt()
-                        if (sample != 0) frameHasSignal = true
-                        val sampleAbs = abs(sample)
-                        if (sampleAbs > intervalPeak) intervalPeak = sampleAbs
-                        val norm = sample / FULL_SCALE
-                        sumSquares += norm * norm
-                    }
-                    if (frameHasSignal) {
-                        nonZeroFrames += 1L
-                    }
+                if (bytesRead == 0) {
+                    if (!running.get()) break
+                    continue
                 }
-                totalFrames += framesRead
+
+                try {
+                    outputStream.write(buffer, 0, bytesRead)
+                } catch (e: IOException) {
+                    emitLog(callback, "Pipe closed (${e.javaClass.simpleName}: ${e.message}); stopping capture")
+                    stopReason = "Pipe closed"
+                    break
+                }
+
+                totalChunks += 1L
+                totalBytes += bytesRead.toLong()
 
                 val nowNs = SystemClock.elapsedRealtimeNanos()
-                if (nowNs - lastTelemetryNs >= TELEMETRY_INTERVAL_NS) {
-                    val sampleCount = max(framesRead * channelCount, 1)
-                    val rms = sqrt(sumSquares / sampleCount)
-                    val rmsDb = max(20.0 * log10(max(rms, 1e-6)), DB_FLOOR)
+                if (nowNs - lastSummaryLogNs >= SUMMARY_LOG_INTERVAL_NS) {
                     val elapsedMs = (nowNs - startedNs) / 1_000_000L
-
-                    if (!emitTelemetry(callback, rms, rmsDb, totalFrames, nonZeroFrames, elapsedMs)) {
-                        Log.w(TAG, "Telemetry IPC failed; stopping capture loop")
-                        break
-                    }
-                    lastTelemetryNs = nowNs
-
-                    if (nowNs - lastSummaryLogNs >= SUMMARY_LOG_INTERVAL_NS) {
-                        emitLog(
-                            callback,
-                            String.format(
-                                Locale.US,
-                                "PCM stats: frames=%d nonZero=%d rms=%.4f (%.1f dB) peak=%d elapsed=%dms",
-                                totalFrames,
-                                nonZeroFrames,
-                                rms,
-                                rmsDb,
-                                intervalPeak,
-                                elapsedMs,
-                            ),
-                        )
-                        intervalPeak = 0
-                        lastSummaryLogNs = nowNs
-                    }
+                    emitLog(
+                        callback,
+                        String.format(
+                            Locale.US,
+                            "Pipe writer: chunks=%d bytes=%d elapsed=%dms",
+                            totalChunks,
+                            totalBytes,
+                            elapsedMs,
+                        ),
+                    )
+                    lastSummaryLogNs = nowNs
                 }
             }
         } catch (t: Throwable) {
-            emitLog(callback, "ERROR in capture loop:\n${Log.getStackTraceString(t)}")
+            if (running.get()) {
+                emitLog(callback, "ERROR in capture loop:\n${Log.getStackTraceString(t)}")
+                stopReason = "Capture loop exception"
+            }
         } finally {
             val isCurrentSession = synchronized(lock) { sessionId == loopSessionId }
             if (isCurrentSession && running.get()) {
-                stopCaptureInternal(reason = "Capture loop exited", notifyClient = true)
+                stopCaptureInternal(reason = stopReason, notifyClient = true)
             }
         }
     }
@@ -620,6 +616,7 @@ class AudioCaptureUserService : IAudioCaptureService.Stub {
         val threadToJoin: Thread?
         val recordToRelease: AudioRecord?
         val policyToUnregister: Any?
+        val writePfdToClose: ParcelFileDescriptor?
         val callbackToNotify: IAudioCaptureCallback?
         val recipientToUnlink: IBinder.DeathRecipient?
 
@@ -627,6 +624,7 @@ class AudioCaptureUserService : IAudioCaptureService.Stub {
             threadToJoin = captureThread
             recordToRelease = activeRecord
             policyToUnregister = activePolicy
+            writePfdToClose = activeWritePfd
             callbackToNotify = activeCallback
             recipientToUnlink = activeDeathRecipient
 
@@ -634,11 +632,13 @@ class AudioCaptureUserService : IAudioCaptureService.Stub {
                 threadToJoin != null ||
                     recordToRelease != null ||
                     policyToUnregister != null ||
+                    writePfdToClose != null ||
                     running.get()
 
             captureThread = null
             activeRecord = null
             activePolicy = null
+            activeWritePfd = null
             activeCallback = null
             activeDeathRecipient = null
             running.set(false)
@@ -647,6 +647,14 @@ class AudioCaptureUserService : IAudioCaptureService.Stub {
             if (!hadResources && recipientToUnlink == null) {
                 return
             }
+        }
+
+        val logCallback = callbackToNotify.takeIf { notifyClient }
+
+        // Stop AudioRecord BEFORE joining the reader thread so READ_BLOCKING unblocks
+        // immediately even when Spotify / YouTube Music is paused.
+        if (recordToRelease != null) {
+            stopRecordSafely(recordToRelease, logCallback)
         }
 
         if (threadToJoin != null && threadToJoin !== Thread.currentThread()) {
@@ -659,15 +667,15 @@ class AudioCaptureUserService : IAudioCaptureService.Stub {
         }
 
         if (recordToRelease != null) {
-            releaseRecordSafely(recordToRelease, callbackToNotify.takeIf { notifyClient })
+            releaseRecordSafely(recordToRelease, logCallback)
+        }
+
+        if (writePfdToClose != null) {
+            closeWritePfdSafely(writePfdToClose, logCallback)
         }
 
         if (policyToUnregister != null) {
-            unregisterPolicySafely(
-                policyToUnregister,
-                baseContext,
-                callbackToNotify.takeIf { notifyClient },
-            )
+            unregisterPolicySafely(policyToUnregister, baseContext, logCallback)
         }
 
         if (callbackToNotify != null && recipientToUnlink != null) {
@@ -685,7 +693,7 @@ class AudioCaptureUserService : IAudioCaptureService.Stub {
         }
     }
 
-    private fun releaseRecordSafely(record: AudioRecord, callback: IAudioCaptureCallback?) {
+    private fun stopRecordSafely(record: AudioRecord, callback: IAudioCaptureCallback?) {
         try {
             if (record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                 record.stop()
@@ -694,15 +702,28 @@ class AudioCaptureUserService : IAudioCaptureService.Stub {
             val msg = "WARN: AudioRecord.stop() threw: ${t.javaClass.simpleName}: ${t.message}"
             Log.w(TAG, msg)
             callback?.let { emitLog(it, msg) }
-        } finally {
-            try {
-                record.release()
-                callback?.let { emitLog(it, "AudioRecord released") }
-            } catch (t: Throwable) {
-                val msg = "WARN: AudioRecord.release() threw: ${t.javaClass.simpleName}: ${t.message}"
-                Log.w(TAG, msg)
-                callback?.let { emitLog(it, msg) }
-            }
+        }
+    }
+
+    private fun releaseRecordSafely(record: AudioRecord, callback: IAudioCaptureCallback?) {
+        try {
+            record.release()
+            callback?.let { emitLog(it, "AudioRecord released") }
+        } catch (t: Throwable) {
+            val msg = "WARN: AudioRecord.release() threw: ${t.javaClass.simpleName}: ${t.message}"
+            Log.w(TAG, msg)
+            callback?.let { emitLog(it, msg) }
+        }
+    }
+
+    private fun closeWritePfdSafely(pfd: ParcelFileDescriptor, callback: IAudioCaptureCallback?) {
+        try {
+            pfd.close()
+            callback?.let { emitLog(it, "PCM pipe write fd closed") }
+        } catch (t: Throwable) {
+            val msg = "WARN: pcmWriteFd.close() threw: ${t.javaClass.simpleName}: ${t.message}"
+            Log.w(TAG, msg)
+            callback?.let { emitLog(it, msg) }
         }
     }
 
@@ -781,22 +802,6 @@ class AudioCaptureUserService : IAudioCaptureService.Stub {
         }
     }
 
-    private fun emitTelemetry(
-        callback: IAudioCaptureCallback,
-        rms: Double,
-        rmsDb: Double,
-        totalFrames: Long,
-        nonZeroFrames: Long,
-        elapsedMs: Long,
-    ): Boolean {
-        return try {
-            callback.onTelemetry(rms, rmsDb, totalFrames, nonZeroFrames, elapsedMs)
-            true
-        } catch (_: Throwable) {
-            false
-        }
-    }
-
     private fun emitState(callback: IAudioCaptureCallback, capturing: Boolean, summary: String) {
         try {
             callback.onStateChanged(capturing, summary)
@@ -854,13 +859,11 @@ class AudioCaptureUserService : IAudioCaptureService.Stub {
         const val TAG = "SyncBeatUserSvc"
         const val POLICY_PKG = "android.media.audiopolicy."
         const val SHELL_PACKAGE = "com.android.shell"
-        const val STANDARD_SAMPLE_RATE = 48_000
-        const val STANDARD_CHUNK_FRAMES = 240 // 5 ms @ 48 kHz stereo (960 bytes)
-        const val PRIVILEGED_SAMPLE_RATE = 16_000
-        const val PRIVILEGED_CHUNK_FRAMES = 80 // 5 ms @ 16 kHz mono (160 bytes)
-        const val FULL_SCALE = 32768.0
-        const val DB_FLOOR = -96.0
-        const val TELEMETRY_INTERVAL_NS = 50_000_000L
+        const val SAMPLE_RATE = 48_000
+        const val CHANNEL_COUNT = 2
+        const val CHUNK_FRAMES = 240 // 5 ms @ 48 kHz
+        const val BYTES_PER_SAMPLE = 2
+        const val CHUNK_BYTES = CHUNK_FRAMES * CHANNEL_COUNT * BYTES_PER_SAMPLE // 960 bytes
         const val SUMMARY_LOG_INTERVAL_NS = 2_000_000_000L
         const val THREAD_JOIN_TIMEOUT_MS = 500L
         const val MAX_STARTUP_LOGS = 100

@@ -32,13 +32,22 @@ jobs:
         with:
           gradle-version: '8.8'
 
-      - name: Ensure Android SDK 35 is installed
+      - name: Ensure Android SDK 35, NDK, and CMake are installed
         run: |
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          set +o pipefail
           yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
-          if [ ! -d "$ANDROID_HOME/platforms/android-35" ] || [ ! -d "$ANDROID_HOME/build-tools/35.0.0" ]; then
-            "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0"
+          PACKAGES=()
+          [ ! -d "$ANDROID_HOME/platforms/android-35" ] && PACKAGES+=("platforms;android-35")
+          [ ! -d "$ANDROID_HOME/build-tools/35.0.0" ] && PACKAGES+=("build-tools;35.0.0")
+          [ ! -d "$ANDROID_HOME/ndk/27.2.12479018" ] && PACKAGES+=("ndk;27.2.12479018")
+          [ ! -d "$ANDROID_HOME/cmake/3.22.1" ] && PACKAGES+=("cmake;3.22.1")
+          if [ ${#PACKAGES[@]} -gt 0 ]; then
+            echo "Installing SDK packages: ${PACKAGES[*]}"
+            yes | "$SDKMANAGER" --install "${PACKAGES[@]}" > /dev/null
+            yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
           fi
+          set -o pipefail
 
       - name: Build debug APK
         run: gradle assembleDebug --stacktrace

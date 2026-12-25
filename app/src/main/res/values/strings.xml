@@ -1,4 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">SyncBeat</string>
+    <string name="notification_channel_name">SyncBeat Playback</string>
+    <string name="notification_channel_description">Keeps delayed audio playback and test beat active with screen off.</string>
+    <string name="notification_action_stop">Stop</string>
 </resources>

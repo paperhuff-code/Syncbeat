@@ -1,34 +1,30 @@
 package com.syncbeat.app.ui
 
+import android.Manifest
 import android.app.Application
 import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.IBinder
-import android.util.Log
+import android.os.PowerManager
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.syncbeat.app.BuildConfig
-import com.syncbeat.app.shizuku.AudioCaptureUserService
-import com.syncbeat.app.shizuku.IAudioCaptureCallback
-import com.syncbeat.app.shizuku.IAudioCaptureService
+import com.syncbeat.app.service.SessionMode
+import com.syncbeat.app.service.ShizukuStatus
+import com.syncbeat.app.service.SyncBeatService
 import com.syncbeat.app.shizuku.TargetApps
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import rikka.shizuku.Shizuku
 import java.util.Locale
-import java.util.concurrent.atomic.AtomicBoolean
-
-enum class ShizukuStatus(val label: String) {
-    NOT_RUNNING("Not Running"),
-    PERMISSION_NEEDED("Permission Needed"),
-    READY("Ready"),
-}
 
 data class TargetAppState(
     val displayName: String,
@@ -41,9 +37,11 @@ data class MainUiState(
     val shizukuStatus: ShizukuStatus = ShizukuStatus.NOT_RUNNING,
     val shizukuUid: Int? = null,
     val userServiceConnected: Boolean = false,
+    val sessionMode: SessionMode = SessionMode.IDLE,
     val isBusyStarting: Boolean = false,
-    val isCapturing: Boolean = false,
-    val allowPrivilegedCapture: Boolean = false,
+    val wakeLockHeld: Boolean = false,
+    val batteryUnrestricted: Boolean = false,
+    val notificationsGranted: Boolean = false,
     val statusSummary: String = "Idle",
     val targetApps: List<TargetAppState> = emptyList(),
     val rmsAmplitude: Double = 0.0,
@@ -51,255 +49,128 @@ data class MainUiState(
     val totalFrames: Long = 0L,
     val nonZeroFrames: Long = 0L,
     val elapsedMs: Long = 0L,
+    val bufferFillMs: Double = 0.0,
+    val xRunCount: Long = 0L,
+    val oboeSampleRate: Long = 0L,
+    val oboeFramesPerBurst: Long = 0L,
+    val overflowDroppedFrames: Long = 0L,
+    val reprimeCount: Long = 0L,
+    val trimCount: Long = 0L,
+    val isPrimed: Boolean = false,
+    val streamInfo: String = "Idle",
+    val lastErrorCode: Long = 0L,
     val logs: List<String> = emptyList(),
-)
+) {
+    val isCapturing: Boolean get() = sessionMode == SessionMode.CAPTURING
+    val isTestBeatActive: Boolean get() = sessionMode == SessionMode.TEST_BEAT
+}
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val diagnosticsLog = DiagnosticsLog()
-    private val listenersRegistered = AtomicBoolean(false)
-    private val serviceBound = AtomicBoolean(false)
-    private val pendingStart = AtomicBoolean(false)
-    private val tornDown = AtomicBoolean(false)
-
-    @Volatile
-    private var captureService: IAudioCaptureService? = null
-
-    private val userServiceArgs = Shizuku.UserServiceArgs(
-        ComponentName(application, AudioCaptureUserService::class.java),
-    )
-        .daemon(false)
-        .processNameSuffix("audio_capture")
-        .debuggable(BuildConfig.DEBUG)
-        .version(BuildConfig.VERSION_CODE)
+    private var boundService: SyncBeatService? = null
+    private var serviceStateJob: Job? = null
+    private var isServiceBound = false
 
     private val _uiState = MutableStateFlow(
-        MainUiState(targetApps = loadTargetApps()),
+        MainUiState(
+            targetApps = loadTargetApps(),
+            batteryUnrestricted = checkBatteryUnrestricted(),
+            notificationsGranted = checkNotificationsGranted(),
+        ),
     )
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
 
-    private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
-        appendAppLog("Shizuku binder received")
-        refreshShizukuState()
-    }
-
-    private val binderDeadListener = Shizuku.OnBinderDeadListener {
-        appendAppLog("Shizuku binder died")
-        captureService = null
-        serviceBound.set(false)
-        pendingStart.set(false)
-        _uiState.update {
-            it.copy(
-                shizukuStatus = ShizukuStatus.NOT_RUNNING,
-                shizukuUid = null,
-                userServiceConnected = false,
-                isBusyStarting = false,
-                isCapturing = false,
-                statusSummary = "Shizuku binder died",
-            )
-        }
-    }
-
-    private val permissionResultListener =
-        Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
-            if (requestCode == SHIZUKU_PERMISSION_REQUEST_CODE) {
-                val granted = grantResult == PackageManager.PERMISSION_GRANTED
-                appendAppLog("Shizuku permission result: granted=$granted (code=$grantResult)")
-                refreshShizukuState()
-            }
-        }
-
-    private val captureCallback = object : IAudioCaptureCallback.Stub() {
-        override fun onLog(message: String?) {
-            if (!message.isNullOrBlank()) {
-                val updated = diagnosticsLog.appendRaw(message)
-                _uiState.update { it.copy(logs = updated) }
-            }
-        }
-
-        override fun onTelemetry(
-            rmsAmplitude: Double,
-            rmsDb: Double,
-            totalFrames: Long,
-            nonZeroFrames: Long,
-            elapsedMs: Long,
-        ) {
-            _uiState.update {
-                it.copy(
-                    rmsAmplitude = rmsAmplitude,
-                    rmsDb = rmsDb,
-                    totalFrames = totalFrames,
-                    nonZeroFrames = nonZeroFrames,
-                    elapsedMs = elapsedMs,
-                )
-            }
-        }
-
-        override fun onStateChanged(capturing: Boolean, summary: String?) {
-            _uiState.update {
-                it.copy(
-                    isCapturing = capturing,
-                    isBusyStarting = false,
-                    statusSummary = summary ?: if (capturing) "Capturing" else "Stopped",
-                )
-            }
-        }
-    }
-
     private val serviceConnection = object : ServiceConnection {
-        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
-            if (service == null || !service.pingBinder()) {
-                appendAppLog("ERROR: UserService connected with null/dead IBinder")
-                _uiState.update {
-                    it.copy(
-                        userServiceConnected = false,
-                        isBusyStarting = false,
-                        statusSummary = "UserService binder invalid",
-                    )
+        override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+            val localBinder = binder as? SyncBeatService.LocalBinder ?: return
+            val service = localBinder.getService()
+            boundService = service
+            serviceStateJob?.cancel()
+            serviceStateJob = viewModelScope.launch {
+                service.state.collect { svcState ->
+                    _uiState.update { current ->
+                        current.copy(
+                            shizukuStatus = svcState.shizukuStatus,
+                            shizukuUid = svcState.shizukuUid,
+                            userServiceConnected = svcState.userServiceConnected,
+                            sessionMode = svcState.sessionMode,
+                            isBusyStarting = svcState.isBusyStarting,
+                            wakeLockHeld = svcState.wakeLockHeld,
+                            statusSummary = svcState.statusSummary,
+                            rmsAmplitude = svcState.rmsAmplitude,
+                            rmsDb = svcState.rmsDb,
+                            totalFrames = svcState.totalFrames,
+                            nonZeroFrames = svcState.nonZeroFrames,
+                            elapsedMs = svcState.elapsedMs,
+                            bufferFillMs = svcState.bufferFillMs,
+                            xRunCount = svcState.xRunCount,
+                            oboeSampleRate = svcState.oboeSampleRate,
+                            oboeFramesPerBurst = svcState.oboeFramesPerBurst,
+                            overflowDroppedFrames = svcState.overflowDroppedFrames,
+                            reprimeCount = svcState.reprimeCount,
+                            trimCount = svcState.trimCount,
+                            isPrimed = svcState.isPrimed,
+                            streamInfo = svcState.streamInfo,
+                            lastErrorCode = svcState.lastErrorCode,
+                            logs = svcState.logs,
+                        )
+                    }
                 }
-                return
             }
-            captureService = IAudioCaptureService.Stub.asInterface(service)
-            serviceBound.set(true)
-            appendAppLog("UserService connected: ${name?.flattenToShortString() ?: "unknown"}")
-            _uiState.update { it.copy(userServiceConnected = true) }
-
-            if (pendingStart.getAndSet(false)) {
-                dispatchStartCapture()
-            }
+            service.refreshShizukuState()
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
-            appendAppLog("UserService disconnected: ${name?.flattenToShortString() ?: "unknown"}")
-            captureService = null
-            serviceBound.set(false)
-            pendingStart.set(false)
-            _uiState.update {
-                it.copy(
-                    userServiceConnected = false,
-                    isBusyStarting = false,
-                    isCapturing = false,
-                    statusSummary = "UserService disconnected",
-                )
-            }
+            serviceStateJob?.cancel()
+            serviceStateJob = null
+            boundService = null
         }
     }
 
     init {
-        appendAppLog(
-            "SyncBeat v${BuildConfig.VERSION_NAME} initialized " +
-                "(SDK ${Build.VERSION.SDK_INT}, ${Build.MANUFACTURER} ${Build.MODEL})",
-        )
-        val apps = _uiState.value.targetApps
-        for (app in apps) {
-            appendAppLog("Target ${app.displayName} (${app.packageName}): installed=${app.isInstalled}")
-        }
-        registerShizukuListeners()
-        refreshShizukuState()
+        bindToService()
+        refreshEnvironmentState()
     }
 
-    private fun registerShizukuListeners() {
-        if (!listenersRegistered.compareAndSet(false, true)) return
-        try {
-            Shizuku.addBinderReceivedListenerSticky(binderReceivedListener)
-            Shizuku.addBinderDeadListener(binderDeadListener)
-            Shizuku.addRequestPermissionResultListener(permissionResultListener)
-        } catch (t: Throwable) {
-            appendAppLog("ERROR registering Shizuku listeners:\n${Log.getStackTraceString(t)}")
-        }
+    private fun bindToService() {
+        val app = getApplication<Application>()
+        val intent = Intent(app, SyncBeatService::class.java)
+        isServiceBound = app.bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
     }
 
-    fun refreshShizukuState() {
-        val alive = try {
-            Shizuku.pingBinder()
-        } catch (_: Throwable) {
-            false
-        }
-        if (!alive) {
-            _uiState.update {
-                it.copy(
-                    shizukuStatus = ShizukuStatus.NOT_RUNNING,
-                    shizukuUid = null,
-                    userServiceConnected = false,
-                    isCapturing = false,
-                    isBusyStarting = false,
-                )
-            }
-            return
-        }
-
-        if (Shizuku.isPreV11()) {
-            appendAppLog("ERROR: Shizuku pre-v11 is unsupported")
-            _uiState.update {
-                it.copy(
-                    shizukuStatus = ShizukuStatus.NOT_RUNNING,
-                    shizukuUid = null,
-                    statusSummary = "Shizuku v11+ required",
-                )
-            }
-            return
-        }
-
-        val uid = try {
-            Shizuku.getUid()
-        } catch (t: Throwable) {
-            appendAppLog("WARN: Shizuku.getUid() failed: ${t.message}")
-            null
-        }
-
-        val granted = try {
-            Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
-        } catch (t: Throwable) {
-            appendAppLog("WARN: Shizuku.checkSelfPermission() failed: ${t.message}")
-            false
-        }
-
-        val status = if (granted) ShizukuStatus.READY else ShizukuStatus.PERMISSION_NEEDED
-        appendAppLog("Shizuku status: ${status.label} (uid=${uid ?: "?"})")
+    fun refreshEnvironmentState() {
+        val batteryUnrestricted = checkBatteryUnrestricted()
+        val notificationsGranted = checkNotificationsGranted()
         _uiState.update {
             it.copy(
-                shizukuStatus = status,
-                shizukuUid = uid,
+                batteryUnrestricted = batteryUnrestricted,
+                notificationsGranted = notificationsGranted,
                 targetApps = loadTargetApps(previous = it.targetApps),
             )
         }
+        boundService?.refreshShizukuState()
+    }
+
+    fun refreshShizukuState() {
+        refreshEnvironmentState()
     }
 
     fun requestShizukuPermission() {
-        val alive = try {
-            Shizuku.pingBinder()
-        } catch (_: Throwable) {
-            false
-        }
-        if (!alive) {
-            appendAppLog("Cannot request permission: Shizuku is not running")
-            refreshShizukuState()
-            return
-        }
-        if (Shizuku.isPreV11()) {
-            appendAppLog("Cannot request permission: Shizuku pre-v11 is unsupported")
-            return
-        }
-        try {
-            if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
-                appendAppLog("Shizuku permission already granted")
-                refreshShizukuState()
-                return
-            }
-            if (Shizuku.shouldShowRequestPermissionRationale()) {
-                appendAppLog(
-                    "Shizuku permission was previously denied permanently; authorize SyncBeat in the Shizuku app.",
-                )
-            }
-            appendAppLog("Requesting Shizuku permission...")
-            Shizuku.requestPermission(SHIZUKU_PERMISSION_REQUEST_CODE)
-        } catch (t: Throwable) {
-            appendAppLog("ERROR requesting Shizuku permission:\n${Log.getStackTraceString(t)}")
-        }
+        boundService?.requestShizukuPermission()
+    }
+
+    fun onNotificationPermissionResult(granted: Boolean) {
+        _uiState.update { it.copy(notificationsGranted = granted) }
+        logEvent("POST_NOTIFICATIONS permission result: granted=$granted")
+    }
+
+    fun logEvent(message: String) {
+        boundService?.appendAppLog(message)
     }
 
     fun toggleApp(packageName: String) {
-        if (_uiState.value.isCapturing || _uiState.value.isBusyStarting) return
+        val s = _uiState.value
+        if (s.isCapturing || s.isBusyStarting) return
         _uiState.update { state ->
             state.copy(
                 targetApps = state.targetApps.map { app ->
@@ -309,128 +180,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun setPrivilegedCapture(enabled: Boolean) {
-        if (_uiState.value.isCapturing || _uiState.value.isBusyStarting) return
-        _uiState.update { it.copy(allowPrivilegedCapture = enabled) }
-        val mode = if (enabled) "16 kHz mono (privileged=true)" else "48 kHz stereo (privileged=false)"
-        appendAppLog("Capture mode set to $mode")
-    }
-
     fun startCapture() {
-        val state = _uiState.value
-        if (state.shizukuStatus != ShizukuStatus.READY) {
-            appendAppLog("Start blocked: Shizuku status is ${state.shizukuStatus.label}")
+        val s = _uiState.value
+        if (s.shizukuStatus != ShizukuStatus.READY) {
+            logEvent("Start blocked: Shizuku status is ${s.shizukuStatus.label}")
             return
         }
-        val selected = state.targetApps.filter { it.isSelected }
-        if (selected.isEmpty()) {
-            appendAppLog("Start blocked: no target apps checked")
+        val packages = s.targetApps.filter { it.isSelected }.map { it.packageName }.toTypedArray()
+        if (packages.isEmpty()) {
+            logEvent("Start blocked: no target apps checked")
             return
         }
-        if (state.isCapturing || state.isBusyStarting) return
+        if (s.isCapturing || s.isBusyStarting) return
 
-        _uiState.update {
-            it.copy(
-                isBusyStarting = true,
-                rmsAmplitude = 0.0,
-                rmsDb = -96.0,
-                totalFrames = 0L,
-                nonZeroFrames = 0L,
-                elapsedMs = 0L,
-                statusSummary = "Binding Shizuku UserService...",
-            )
-        }
-
-        val current = captureService
-        if (current != null && runCatching { current.asBinder().pingBinder() }.getOrDefault(false)) {
-            dispatchStartCapture()
-            return
-        }
-
-        pendingStart.set(true)
-        appendAppLog("Binding AudioCaptureUserService (daemon=false)...")
-        try {
-            Shizuku.bindUserService(userServiceArgs, serviceConnection)
-            serviceBound.set(true)
-        } catch (t: Throwable) {
-            pendingStart.set(false)
-            serviceBound.set(false)
-            appendAppLog("ERROR binding UserService:\n${Log.getStackTraceString(t)}")
-            _uiState.update {
-                it.copy(
-                    isBusyStarting = false,
-                    statusSummary = "Bind failed: ${t.javaClass.simpleName}",
-                )
-            }
-        }
+        val app = getApplication<Application>()
+        ContextCompat.startForegroundService(app, SyncBeatService.createStartCaptureIntent(app, packages))
     }
 
-    private fun dispatchStartCapture() {
-        val service = captureService ?: run {
-            appendAppLog("ERROR: dispatchStartCapture called with null service")
-            _uiState.update { it.copy(isBusyStarting = false, statusSummary = "Service unavailable") }
-            return
-        }
-        val state = _uiState.value
-        val packages = state.targetApps
-            .filter { it.isSelected }
-            .map { it.packageName }
-            .toTypedArray()
-        val privileged = state.allowPrivilegedCapture
-        val modeLabel = if (privileged) "16 kHz mono (privileged=true)" else "48 kHz stereo (privileged=false)"
-        appendAppLog("Invoking startCapture(${packages.joinToString()}, mode=$modeLabel)")
-        _uiState.update { it.copy(statusSummary = "Registering AudioPolicy ($modeLabel)...") }
-
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                service.startCapture(packages, privileged, captureCallback)
-            } catch (t: Throwable) {
-                appendAppLog("ERROR calling startCapture:\n${Log.getStackTraceString(t)}")
-                _uiState.update {
-                    it.copy(
-                        isBusyStarting = false,
-                        isCapturing = false,
-                        statusSummary = "IPC error: ${t.javaClass.simpleName}",
-                    )
-                }
-            }
-        }
+    fun stopSession() {
+        val app = getApplication<Application>()
+        app.startService(SyncBeatService.createStopIntent(app))
     }
 
-    fun stopCapture() {
-        pendingStart.set(false)
-        val service = captureService
-        if (service == null) {
-            _uiState.update {
-                it.copy(
-                    isCapturing = false,
-                    isBusyStarting = false,
-                    statusSummary = "Stopped",
-                )
-            }
-            return
-        }
-        appendAppLog("Requesting stopCapture()...")
-        _uiState.update { it.copy(statusSummary = "Stopping capture...") }
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                service.stopCapture()
-            } catch (t: Throwable) {
-                appendAppLog("ERROR calling stopCapture:\n${Log.getStackTraceString(t)}")
-                _uiState.update {
-                    it.copy(
-                        isCapturing = false,
-                        isBusyStarting = false,
-                        statusSummary = "Stopped (IPC error)",
-                    )
-                }
-            }
+    fun setTestBeatEnabled(enabled: Boolean) {
+        val app = getApplication<Application>()
+        if (enabled) {
+            ContextCompat.startForegroundService(app, SyncBeatService.createStartTestBeatIntent(app))
+        } else if (_uiState.value.isTestBeatActive || _uiState.value.isBusyStarting) {
+            app.startService(SyncBeatService.createStopIntent(app))
         }
     }
 
     fun clearLog() {
-        _uiState.update { it.copy(logs = diagnosticsLog.clear()) }
-        appendAppLog("Log cleared")
+        boundService?.clearLog()
     }
 
     fun buildCopyableReport(): String {
@@ -439,29 +221,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             "${app.displayName}[selected=${app.isSelected},installed=${app.isInstalled}]"
         }
         return buildString {
-            appendLine("=== SyncBeat Phase 1 Diagnostics ===")
+            appendLine("=== SyncBeat Phase 2 Diagnostics ===")
             appendLine("App: com.syncbeat.app v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})")
             appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE}, SDK ${Build.VERSION.SDK_INT})")
             appendLine("Build: ${Build.DISPLAY}")
             appendLine("Shizuku: ${s.shizukuStatus.label} (uid=${s.shizukuUid ?: "n/a"}, userService=${s.userServiceConnected})")
+            appendLine(
+                "Power/Perms: batteryUnrestricted=${s.batteryUnrestricted} " +
+                    "notificationsGranted=${s.notificationsGranted} wakeLockHeld=${s.wakeLockHeld}",
+            )
             appendLine("Targets: $targets")
-            val modeLine = if (s.allowPrivilegedCapture) {
-                "16 kHz mono (allowPrivilegedPlaybackCapture=true)"
-            } else {
-                "48 kHz stereo (allowPrivilegedPlaybackCapture=false)"
-            }
-            appendLine("Mode: $modeLine")
+            appendLine("Mode: 48 kHz stereo (allowPrivilegedPlaybackCapture=false)")
+            appendLine("Session: ${s.sessionMode.name} summary=\"${s.statusSummary}\"")
+            appendLine("OboeStream: ${s.streamInfo}")
             appendLine(
                 String.format(
                     Locale.US,
-                    "State: capturing=%s summary=\"%s\" rms=%.4f (%.1f dB) nonZero=%d total=%d elapsed=%dms",
-                    s.isCapturing,
-                    s.statusSummary,
+                    "Telemetry: rms=%.4f (%.1f dB) nonZero=%d total=%d elapsed=%dms " +
+                        "bufferFill=%.1fms primed=%s xruns=%d rate=%d burst=%d " +
+                        "reprimes=%d trims=%d drops=%d lastError=%d",
                     s.rmsAmplitude,
                     s.rmsDb,
                     s.nonZeroFrames,
                     s.totalFrames,
                     s.elapsedMs,
+                    s.bufferFillMs,
+                    s.isPrimed,
+                    s.xRunCount,
+                    s.oboeSampleRate,
+                    s.oboeFramesPerBurst,
+                    s.reprimeCount,
+                    s.trimCount,
+                    s.overflowDroppedFrames,
+                    s.lastErrorCode,
                 ),
             )
             appendLine("--- LOG ---")
@@ -471,51 +263,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun teardown() {
-        if (!tornDown.compareAndSet(false, true)) return
-        pendingStart.set(false)
-
-        val service = captureService
-        captureService = null
-
-        if (service != null) {
-            try {
-                if (service.asBinder().pingBinder()) {
-                    service.stopCapture()
-                }
-            } catch (t: Throwable) {
-                Log.w(TAG, "stopCapture during teardown failed", t)
-            }
-        }
-
-        if (serviceBound.getAndSet(false)) {
-            try {
-                Shizuku.unbindUserService(userServiceArgs, serviceConnection, true)
-            } catch (t: Throwable) {
-                Log.w(TAG, "unbindUserService during teardown failed", t)
-            }
-        }
-
-        if (listenersRegistered.compareAndSet(true, false)) {
-            try {
-                Shizuku.removeBinderReceivedListener(binderReceivedListener)
-                Shizuku.removeBinderDeadListener(binderDeadListener)
-                Shizuku.removeRequestPermissionResultListener(permissionResultListener)
-            } catch (t: Throwable) {
-                Log.w(TAG, "remove Shizuku listeners failed", t)
-            }
-        }
-    }
-
     override fun onCleared() {
-        teardown()
+        serviceStateJob?.cancel()
+        serviceStateJob = null
+        boundService = null
+        // Unbind UI observer only; do not stop an active mediaPlayback foreground session.
+        if (isServiceBound) {
+            isServiceBound = false
+            runCatching { getApplication<Application>().unbindService(serviceConnection) }
+        }
         super.onCleared()
     }
 
-    private fun appendAppLog(message: String) {
-        Log.i(TAG, message)
-        val updated = diagnosticsLog.appendApp(message)
-        _uiState.update { it.copy(logs = updated) }
+    private fun checkBatteryUnrestricted(): Boolean {
+        val app = getApplication<Application>()
+        val pm = app.getSystemService(PowerManager::class.java) ?: return false
+        return pm.isIgnoringBatteryOptimizations(app.packageName)
+    }
+
+    private fun checkNotificationsGranted(): Boolean {
+        val app = getApplication<Application>()
+        return ContextCompat.checkSelfPermission(
+            app,
+            Manifest.permission.POST_NOTIFICATIONS,
+        ) == PackageManager.PERMISSION_GRANTED
     }
 
     private fun loadTargetApps(previous: List<TargetAppState> = emptyList()): List<TargetAppState> {
@@ -537,10 +308,5 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 isInstalled = installed,
             )
         }
-    }
-
-    private companion object {
-        const val TAG = "SyncBeatVM"
-        const val SHIZUKU_PERMISSION_REQUEST_CODE = 1001
     }
 }

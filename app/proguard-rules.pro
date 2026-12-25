@@ -4,3 +4,4 @@
 -keep class com.syncbeat.app.shizuku.IAudioCaptureService$Stub { *; }
 -keep class com.syncbeat.app.shizuku.IAudioCaptureCallback { *; }
 -keep class com.syncbeat.app.shizuku.IAudioCaptureCallback$Stub { *; }
+-keep class com.syncbeat.app.audio.NativeAudioEngine { *; }

@@ -35,6 +35,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -59,6 +60,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.syncbeat.app.BuildConfig
+import com.syncbeat.app.service.SessionMode
+import com.syncbeat.app.service.ShizukuStatus
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -68,7 +72,12 @@ private val StatusAmber = Color(0xFFF59E0B)
 private val StatusRed = Color(0xFFEF4444)
 
 @Composable
-fun MainScreen(viewModel: MainViewModel) {
+fun MainScreen(
+    viewModel: MainViewModel,
+    onRequestNotificationPermission: () -> Unit,
+    onOpenBatterySettings: () -> Unit,
+    onEnsureNotificationPrompt: () -> Unit,
+) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val clipboard = LocalClipboardManager.current
     val snackbarHostState = remember { SnackbarHostState() }
@@ -107,17 +116,34 @@ fun MainScreen(viewModel: MainViewModel) {
                 onRefresh = viewModel::refreshShizukuState,
             )
 
+            PowerAndPermissionsCard(
+                batteryUnrestricted = state.batteryUnrestricted,
+                notificationsGranted = state.notificationsGranted,
+                onOpenBatterySettings = onOpenBatterySettings,
+                onRequestNotificationPermission = onRequestNotificationPermission,
+            )
+
             TargetAppsCard(
                 apps = state.targetApps,
                 enabled = !state.isCapturing && !state.isBusyStarting,
                 onToggleApp = viewModel::toggleApp,
             )
 
-            CaptureControlCard(
+            TestBeatCard(
+                isActive = state.isTestBeatActive,
+                onToggle = { enabled ->
+                    if (enabled) onEnsureNotificationPrompt()
+                    viewModel.setTestBeatEnabled(enabled)
+                },
+            )
+
+            PlaybackAndCaptureCard(
                 state = state,
-                onSelectPrivilegedMode = viewModel::setPrivilegedCapture,
-                onStartCapture = viewModel::startCapture,
-                onStopCapture = viewModel::stopCapture,
+                onStartCapture = {
+                    onEnsureNotificationPrompt()
+                    viewModel.startCapture()
+                },
+                onStopSession = viewModel::stopSession,
             )
 
             DiagnosticsLogCard(
@@ -148,10 +174,40 @@ private fun HeaderSection() {
             color = MaterialTheme.colorScheme.onBackground,
         )
         Text(
-            text = "Phase 1 · Shizuku AudioPolicy Feasibility Spike",
+            text = "Phase 2 · Delayed Playback & Screen-Off Service · v${BuildConfig.VERSION_NAME}",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+    }
+}
+
+@Composable
+private fun StatusBadge(
+    text: String,
+    color: Color,
+) {
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = color.copy(alpha = 0.16f),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(color),
+            )
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = color,
+            )
+        }
     }
 }
 
@@ -193,29 +249,7 @@ private fun ShizukuStatusCard(
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
                 )
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = badgeColor.copy(alpha = 0.16f),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(8.dp)
-                                .clip(CircleShape)
-                                .background(badgeColor),
-                        )
-                        Text(
-                            text = badgeText,
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = badgeColor,
-                        )
-                    }
-                }
+                StatusBadge(text = badgeText, color = badgeColor)
             }
 
             if (status == ShizukuStatus.READY) {
@@ -240,6 +274,86 @@ private fun ShizukuStatusCard(
                 OutlinedButton(onClick = onRefresh) {
                     Text(text = "Refresh")
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PowerAndPermissionsCard(
+    batteryUnrestricted: Boolean,
+    notificationsGranted: Boolean,
+    onOpenBatterySettings: () -> Unit,
+    onRequestNotificationPermission: () -> Unit,
+) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Battery Optimization",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                StatusBadge(
+                    text = if (batteryUnrestricted) "Unrestricted" else "Optimized",
+                    color = if (batteryUnrestricted) StatusGreen else StatusAmber,
+                )
+            }
+
+            Text(
+                text = if (batteryUnrestricted) {
+                    "Exempt from Doze / One UI background throttling during screen-off playback."
+                } else {
+                    "Set SyncBeat to Unrestricted on One UI so playback survives screen lock."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (batteryUnrestricted) {
+                    OutlinedButton(
+                        onClick = onOpenBatterySettings,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(text = "Battery Settings")
+                    }
+                } else {
+                    Button(
+                        onClick = onOpenBatterySettings,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(text = "Set Unrestricted")
+                    }
+                }
+
+                if (!notificationsGranted) {
+                    OutlinedButton(onClick = onRequestNotificationPermission) {
+                        Text(text = "Allow Alerts")
+                    }
+                }
+            }
+
+            if (!notificationsGranted) {
+                Text(
+                    text = "Notification permission denied — foreground service still runs, but the one-tap Stop notification is hidden.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = StatusAmber,
+                )
             }
         }
     }
@@ -315,16 +429,56 @@ private fun TargetAppsCard(
 }
 
 @Composable
-private fun CaptureControlCard(
+private fun TestBeatCard(
+    isActive: Boolean,
+    onToggle: (Boolean) -> Unit,
+) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = "Test Beat (120 BPM)",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = "3 ms Hann-windowed 1.5 kHz click every 500 ms · works without Shizuku (stops active capture).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Switch(
+                checked = isActive,
+                onCheckedChange = onToggle,
+            )
+        }
+    }
+}
+
+@Composable
+private fun PlaybackAndCaptureCard(
     state: MainUiState,
-    onSelectPrivilegedMode: (Boolean) -> Unit,
     onStartCapture: () -> Unit,
-    onStopCapture: () -> Unit,
+    onStopSession: () -> Unit,
 ) {
     val hasSelection = state.targetApps.any { it.isSelected }
-    val modeEditable = !state.isCapturing && !state.isBusyStarting
     val canStart = state.shizukuStatus == ShizukuStatus.READY && hasSelection && !state.isBusyStarting
-    val formatLabel = if (state.allowPrivilegedCapture) "16 kHz · 16-bit Mono" else "48 kHz · 16-bit Stereo"
+    val isActive = state.isCapturing || state.isTestBeatActive || state.isBusyStarting
 
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -341,69 +495,27 @@ private fun CaptureControlCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "Loopback Capture",
+                    text = "Delayed Playback",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
                 )
-                Text(
-                    text = formatLabel,
-                    style = MaterialTheme.typography.labelSmall,
-                    fontFamily = FontFamily.Monospace,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant,
                 ) {
-                    if (!state.allowPrivilegedCapture) {
-                        Button(
-                            onClick = { onSelectPrivilegedMode(false) },
-                            enabled = modeEditable,
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Text(text = "48 kHz Stereo", fontSize = 12.sp)
-                        }
-                        OutlinedButton(
-                            onClick = { onSelectPrivilegedMode(true) },
-                            enabled = modeEditable,
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Text(text = "16 kHz Privileged", fontSize = 12.sp)
-                        }
-                    } else {
-                        OutlinedButton(
-                            onClick = { onSelectPrivilegedMode(false) },
-                            enabled = modeEditable,
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Text(text = "48 kHz Stereo", fontSize = 12.sp)
-                        }
-                        Button(
-                            onClick = { onSelectPrivilegedMode(true) },
-                            enabled = modeEditable,
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Text(text = "16 kHz Privileged", fontSize = 12.sp)
-                        }
-                    }
+                    Text(
+                        text = "48 kHz · 16-bit Stereo",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                    )
                 }
-                Text(
-                    text = if (state.allowPrivilegedCapture) {
-                        "allowPrivilegedPlaybackCapture(true) — Android caps AudioMix at 16 kHz mono."
-                    } else {
-                        "allowPrivilegedPlaybackCapture(false) — full 48 kHz stereo; tests if targets allow loopback."
-                    },
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
             }
 
-            if (state.isCapturing || state.isBusyStarting) {
+            if (isActive) {
                 Button(
-                    onClick = onStopCapture,
+                    onClick = onStopSession,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = StatusRed,
                         contentColor = Color.White,
@@ -411,7 +523,7 @@ private fun CaptureControlCard(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
-                        text = "Stop Capture",
+                        text = if (state.isTestBeatActive) "Stop Test Beat" else "Stop Capture",
                         fontWeight = FontWeight.SemiBold,
                     )
                 }
@@ -422,7 +534,7 @@ private fun CaptureControlCard(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
-                        text = "Start Capture",
+                        text = "Start Capture (150 ms Delay)",
                         fontWeight = FontWeight.SemiBold,
                     )
                 }
@@ -437,13 +549,13 @@ private fun CaptureControlCard(
             if (state.isCapturing) {
                 Surface(
                     shape = RoundedCornerShape(10.dp),
-                    color = StatusAmber.copy(alpha = 0.14f),
+                    color = StatusGreen.copy(alpha = 0.14f),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
-                        text = "Exclusive ROUTE_FLAG_LOOP_BACK active — phone speakers are intentionally silent until Stop or app close.",
+                        text = "ROUTE_FLAG_LOOP_BACK active — audio plays back locally via Oboe with 150 ms delay (no audio focus requested).",
                         style = MaterialTheme.typography.bodySmall,
-                        color = StatusAmber,
+                        color = StatusGreen,
                         modifier = Modifier.padding(10.dp),
                     )
                 }
@@ -458,17 +570,81 @@ private fun CaptureControlCard(
                 MetricTile(
                     label = "Non-Zero Frames",
                     value = String.format(Locale.US, "%,d", state.nonZeroFrames),
-                    highlight = state.nonZeroFrames > 0L,
+                    color = if (state.nonZeroFrames > 0L) StatusGreen else MaterialTheme.colorScheme.onSurface,
                 )
                 MetricTile(
                     label = "Total Frames",
                     value = String.format(Locale.US, "%,d", state.totalFrames),
-                    highlight = false,
+                    color = MaterialTheme.colorScheme.onSurface,
                 )
                 MetricTile(
                     label = "Elapsed",
                     value = String.format(Locale.US, "%.1f s", state.elapsedMs / 1_000.0),
-                    highlight = false,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                val fillColor = when {
+                    !state.isCapturing -> MaterialTheme.colorScheme.onSurface
+                    state.isPrimed && state.bufferFillMs in 120.0..190.0 -> StatusGreen
+                    else -> StatusAmber
+                }
+                val xrunColor = when {
+                    state.xRunCount > 0L -> StatusRed
+                    state.sessionMode != SessionMode.IDLE -> StatusGreen
+                    else -> MaterialTheme.colorScheme.onSurface
+                }
+                MetricTile(
+                    label = "Buffer Fill",
+                    value = if (state.isCapturing) {
+                        String.format(Locale.US, "%.1f ms", state.bufferFillMs)
+                    } else {
+                        "—"
+                    },
+                    color = fillColor,
+                )
+                MetricTile(
+                    label = "Oboe XRuns",
+                    value = state.xRunCount.toString(),
+                    color = xrunColor,
+                )
+                MetricTile(
+                    label = "Rate / Burst",
+                    value = if (state.oboeSampleRate > 0L) {
+                        "${state.oboeSampleRate} / ${state.oboeFramesPerBurst}"
+                    } else {
+                        "—"
+                    },
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+            }
+
+            Text(
+                text = String.format(
+                    Locale.US,
+                    "Primed: %s · Re-primes: %d · Trims: %d · Drops: %d · WakeLock: %s",
+                    if (state.isPrimed) "yes" else "no",
+                    state.reprimeCount,
+                    state.trimCount,
+                    state.overflowDroppedFrames,
+                    if (state.wakeLockHeld) "held" else "off",
+                ),
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = FontFamily.Monospace,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            if (state.streamInfo != "Idle") {
+                Text(
+                    text = state.streamInfo,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 10.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
         }
@@ -559,7 +735,7 @@ private fun AudioMeterBar(rmsDb: Double, rmsAmplitude: Double) {
 private fun MetricTile(
     label: String,
     value: String,
-    highlight: Boolean,
+    color: Color,
 ) {
     Column {
         Text(
@@ -572,7 +748,7 @@ private fun MetricTile(
             style = MaterialTheme.typography.titleSmall,
             fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.SemiBold,
-            color = if (highlight) StatusGreen else MaterialTheme.colorScheme.onSurface,
+            color = color,
         )
     }
 }
@@ -653,7 +829,7 @@ private fun DiagnosticsLogCard(
                                     color = when {
                                         "ERROR" in line || "FAILED" in line -> Color(0xFFFCA5A5)
                                         "WARN" in line -> Color(0xFFFCD34D)
-                                        "PCM stats:" in line -> Color(0xFF86EFAC)
+                                        "Oboe stats:" in line || "Pipe writer:" in line -> Color(0xFF86EFAC)
                                         else -> Color(0xFFD1D5DB)
                                     },
                                 )
