@@ -17,6 +17,8 @@ object NativeAudioEngine {
 
     fun startCapturePlayback(pipeReadFd: Int): Int = nativeStartCapturePlayback(pipeReadFd)
 
+    fun reopenOutputStream(): Int = nativeReopenOutputStream()
+
     fun startTestBeat(): Int = nativeStartTestBeat()
 
     fun stop() = nativeStop()
@@ -38,6 +40,9 @@ object NativeAudioEngine {
 
     @JvmStatic
     private external fun nativeStartCapturePlayback(pipeReadFd: Int): Int
+
+    @JvmStatic
+    private external fun nativeReopenOutputStream(): Int
 
     @JvmStatic
     private external fun nativeStartTestBeat(): Int

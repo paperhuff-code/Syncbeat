@@ -39,6 +39,7 @@ public:
     // Takes ownership of pipeReadFd (closes it on failure or stop()).
     // Returns 0 (oboe::Result::OK) on success, or negative Oboe Result code on failure.
     int32_t startCapturePlayback(int pipeReadFd);
+    int32_t reopenOutputStream();
     int32_t startTestBeat();
     void stop();
 

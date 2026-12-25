@@ -471,10 +471,57 @@ class SyncBeatService : Service() {
 
             val readPfd = pipe[0]
             val writePfd = pipe[1]
+            var readFdTransferred = false
             var nativeStarted = false
 
             try {
+                _state.update {
+                    it.copy(
+                        sessionMode = SessionMode.CAPTURING,
+                        isBusyStarting = true,
+                        statusSummary = "Registering AudioPolicy (48 kHz stereo -> pipe)...",
+                    )
+                }
+
+                // Start Shizuku AudioPolicy + AudioRecord BEFORE opening Oboe so AudioFlinger's
+                // dynamic loopback route change does not invalidate our AAudio stream (-899).
+                appendAppLog(
+                    "Invoking startCapture(${packages.joinToString()}, 48 kHz stereo, pipe write fd)",
+                )
+                try {
+                    service.startCapture(packages, writePfd, captureCallback)
+                } finally {
+                    // Immediately close the app's local copy of the write end so EOF / EPIPE
+                    // propagates as soon as UserService stops or crashes.
+                    runCatching { writePfd.close() }
+                }
+
+                if (sessionGeneration.get() != gen) {
+                    return@launch
+                }
+
+                val isUserServiceCapturing = runCatching { service.isCapturing }.getOrDefault(false)
+                if (!isUserServiceCapturing) {
+                    appendAppLog("Capture service did not enter capturing state; aborting Oboe open")
+                    stopSession(
+                        reason = "Capture failed to start",
+                        stopSelfAfter = true,
+                        notifyUserService = false,
+                    )
+                    return@launch
+                }
+
+                // Let AudioFlinger finish dynamic AudioPolicy route reconfiguration before opening AAudio.
+                // Kernel pipe holds ~341 ms (64 KB), so 100 ms uses ~19 KB with ample headroom.
+                appendAppLog("Waiting ${CAPTURE_ROUTE_SETTLE_MS}ms for AudioPolicy route to settle before opening Oboe...")
+                delay(CAPTURE_ROUTE_SETTLE_MS)
+
+                if (sessionGeneration.get() != gen) {
+                    return@launch
+                }
+
                 val readFd = readPfd.detachFd()
+                readFdTransferred = true
                 val openCode = try {
                     NativeAudioEngine.startCapturePlayback(readFd)
                 } catch (t: Throwable) {
@@ -483,7 +530,7 @@ class SyncBeatService : Service() {
                     stopSession(
                         reason = "Native engine error: ${t.javaClass.simpleName}",
                         stopSelfAfter = true,
-                        notifyUserService = false,
+                        notifyUserService = true,
                     )
                     return@launch
                 }
@@ -493,41 +540,32 @@ class SyncBeatService : Service() {
                     stopSession(
                         reason = "Oboe open failed ($openCode)",
                         stopSelfAfter = true,
-                        notifyUserService = false,
+                        notifyUserService = true,
                     )
                     return@launch
                 }
                 nativeStarted = true
-
-                val streamInfo = NativeAudioEngine.getStreamInfo()
-                appendAppLog("Oboe capture sink opened: $streamInfo")
 
                 if (sessionGeneration.get() != gen) {
                     NativeAudioEngine.stop()
                     return@launch
                 }
 
+                val streamInfo = NativeAudioEngine.getStreamInfo()
+                appendAppLog("Oboe capture sink opened: $streamInfo")
                 _state.update {
                     it.copy(
                         sessionMode = SessionMode.CAPTURING,
-                        isBusyStarting = true,
+                        isBusyStarting = false,
                         streamInfo = streamInfo,
-                        statusSummary = "Registering AudioPolicy (48 kHz stereo -> pipe)...",
                     )
                 }
 
-                appendAppLog(
-                    "Invoking startCapture(${packages.joinToString()}, 48 kHz stereo, pipe write fd)",
+                updateNotification(
+                    title = "SyncBeat · 150 ms Delay",
+                    text = "Capturing ${packages.size} app(s) @ 48 kHz stereo",
                 )
-                service.startCapture(packages, writePfd, captureCallback)
-
-                if (sessionGeneration.get() == gen) {
-                    updateNotification(
-                        title = "SyncBeat · 150 ms Delay",
-                        text = "Capturing ${packages.size} app(s) @ 48 kHz stereo",
-                    )
-                    startTelemetryLoop(gen, SessionMode.CAPTURING)
-                }
+                startTelemetryLoop(gen, SessionMode.CAPTURING)
             } catch (t: Throwable) {
                 appendAppLog("ERROR during pipe capture start:\n${Log.getStackTraceString(t)}")
                 if (nativeStarted) {
@@ -541,9 +579,9 @@ class SyncBeatService : Service() {
                     )
                 }
             } finally {
-                // Immediately close the app's local copy of the write end so EOF / EPIPE
-                // propagates as soon as UserService stops or crashes.
-                runCatching { writePfd.close() }
+                if (!readFdTransferred) {
+                    runCatching { readPfd.close() }
+                }
             }
         }
     }
@@ -638,6 +676,8 @@ class SyncBeatService : Service() {
             val doubles = DoubleArray(NativeAudioEngine.TELEMETRY_DOUBLES_SIZE)
             val longs = LongArray(NativeAudioEngine.TELEMETRY_LONGS_SIZE)
             var lastLogElapsedMs = 0L
+            var reopenAttempts = 0
+            var lastDisconnectElapsedMs = -1L
 
             while (isActive && sessionGeneration.get() == gen) {
                 val flags = try {
@@ -664,6 +704,13 @@ class SyncBeatService : Service() {
                 val pipeEnded = (flags and NativeAudioEngine.FLAG_PIPE_ENDED) != 0
                 val disconnected = (flags and NativeAudioEngine.FLAG_STREAM_DISCONNECTED) != 0
                 val bufferFillMs = fillFrames * 1000.0 / INPUT_SAMPLE_RATE
+
+                if (!disconnected && reopenAttempts > 0 && lastDisconnectElapsedMs >= 0L &&
+                    elapsedMs - lastDisconnectElapsedMs >= OBOE_HEALTHY_RESET_MS
+                ) {
+                    reopenAttempts = 0
+                    lastDisconnectElapsedMs = -1L
+                }
 
                 _state.update {
                     if (sessionGeneration.get() != gen) {
@@ -712,22 +759,55 @@ class SyncBeatService : Service() {
                     )
                 }
 
-                if (disconnected) {
-                    appendAppLog("WARN: Oboe stream disconnected (code=$lastError); tearing down session")
-                    stopSession(
-                        reason = "Oboe disconnected ($lastError)",
-                        stopSelfAfter = true,
-                        notifyUserService = expectedMode == SessionMode.CAPTURING,
-                    )
-                    break
-                }
-
                 if (expectedMode == SessionMode.CAPTURING && pipeEnded) {
                     appendAppLog("PCM pipe ended (EOF); tearing down session")
                     stopSession(
                         reason = "PCM pipe closed",
                         stopSelfAfter = true,
                         notifyUserService = true,
+                    )
+                    break
+                }
+
+                if (disconnected) {
+                    if (expectedMode == SessionMode.CAPTURING &&
+                        lastError == OBOE_ERROR_DISCONNECTED &&
+                        reopenAttempts < MAX_OBOE_REOPENS
+                    ) {
+                        reopenAttempts += 1
+                        lastDisconnectElapsedMs = elapsedMs
+                        appendAppLog(
+                            "WARN: Oboe stream disconnected (code=$lastError); " +
+                                "reopening stream (attempt $reopenAttempts/$MAX_OBOE_REOPENS)...",
+                        )
+                        delay(OBOE_REOPEN_BACKOFF_MS)
+                        if (!isActive || sessionGeneration.get() != gen) break
+
+                        val reopenCode = try {
+                            NativeAudioEngine.reopenOutputStream()
+                        } catch (t: Throwable) {
+                            appendAppLog("ERROR reopening Oboe stream:\n${Log.getStackTraceString(t)}")
+                            -1
+                        }
+                        if (reopenCode == 0) {
+                            val newInfo = NativeAudioEngine.getStreamInfo()
+                            appendAppLog("Oboe stream reopened (attempt $reopenAttempts/$MAX_OBOE_REOPENS): $newInfo")
+                            _state.update {
+                                if (sessionGeneration.get() == gen) it.copy(streamInfo = newInfo) else it
+                            }
+                            continue
+                        } else {
+                            appendAppLog(
+                                "ERROR: Oboe reopen failed (attempt $reopenAttempts/$MAX_OBOE_REOPENS, code=$reopenCode)",
+                            )
+                        }
+                    }
+
+                    appendAppLog("WARN: Oboe stream disconnected (code=$lastError); tearing down session")
+                    stopSession(
+                        reason = "Oboe disconnected ($lastError)",
+                        stopSelfAfter = true,
+                        notifyUserService = expectedMode == SessionMode.CAPTURING,
                     )
                     break
                 }
@@ -980,6 +1060,11 @@ class SyncBeatService : Service() {
         private const val TELEMETRY_POLL_INTERVAL_MS = 50L
         private const val TELEMETRY_LOG_INTERVAL_MS = 2_000L
         private const val INPUT_SAMPLE_RATE = 48_000.0
+        private const val CAPTURE_ROUTE_SETTLE_MS = 100L
+        private const val OBOE_ERROR_DISCONNECTED = -899L
+        private const val MAX_OBOE_REOPENS = 3
+        private const val OBOE_REOPEN_BACKOFF_MS = 150L
+        private const val OBOE_HEALTHY_RESET_MS = 5_000L
 
         const val ACTION_START_CAPTURE = "com.syncbeat.app.action.START_CAPTURE"
         const val ACTION_START_TEST_BEAT = "com.syncbeat.app.action.START_TEST_BEAT"

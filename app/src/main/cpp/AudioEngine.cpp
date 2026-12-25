@@ -91,6 +91,32 @@ int32_t AudioEngine::startCapturePlayback(int pipeReadFd) {
     return static_cast<int32_t>(oboe::Result::OK);
 }
 
+int32_t AudioEngine::reopenOutputStream() {
+    std::lock_guard<std::mutex> lock(lifecycleMutex_);
+    if (static_cast<Mode>(mode_.load(std::memory_order_acquire)) != Mode::Capture) {
+        return static_cast<int32_t>(oboe::Result::ErrorInvalidState);
+    }
+
+    if (stream_) {
+        stream_->stop();
+        stream_->close();
+        stream_.reset();
+    }
+
+    // Clear stale disconnect flag before opening replacement stream; keep pipe reader,
+    // ring buffer, and cumulative telemetry intact.
+    streamDisconnected_.store(false, std::memory_order_release);
+    lastErrorCode_.store(0, std::memory_order_relaxed);
+    lastXRunCount_.store(0, std::memory_order_relaxed);
+
+    const int32_t openResult = openAndStartStream();
+    if (openResult != static_cast<int32_t>(oboe::Result::OK)) {
+        std::lock_guard<std::mutex> infoLock(infoMutex_);
+        streamInfo_ = "Reopen failed (" + std::to_string(openResult) + ")";
+    }
+    return openResult;
+}
+
 int32_t AudioEngine::startTestBeat() {
     std::lock_guard<std::mutex> lock(lifecycleMutex_);
     stopInternal();

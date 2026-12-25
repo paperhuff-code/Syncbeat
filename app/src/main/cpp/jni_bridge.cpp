@@ -21,6 +21,13 @@ Java_com_syncbeat_app_audio_NativeAudioEngine_nativeStartCapturePlayback(
 }
 
 JNIEXPORT jint JNICALL
+Java_com_syncbeat_app_audio_NativeAudioEngine_nativeReopenOutputStream(
+    JNIEnv* /*env*/,
+    jclass /*clazz*/) {
+    return engine().reopenOutputStream();
+}
+
+JNIEXPORT jint JNICALL
 Java_com_syncbeat_app_audio_NativeAudioEngine_nativeStartTestBeat(
     JNIEnv* /*env*/,
     jclass /*clazz*/) {
