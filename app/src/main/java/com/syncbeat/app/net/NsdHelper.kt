@@ -102,9 +102,10 @@ class NsdHelper(
             registrationListener = null
             l
         }
+        val manager = nsdManager
         val wasActive = advertisingActive.getAndSet(false)
-        if (listener != null && nsdManager != null) {
-            runCatching { nsdManager.unregisterService(listener) }
+        if (listener != null && manager != null) {
+            runCatching { manager.unregisterService(listener) }
                 .onFailure { onLog("WARN: unregisterService threw: ${it.message}") }
         }
         if (wasActive || listener != null) {

@@ -37,7 +37,7 @@ object NetworkUtils {
      *
      * Intentionally enumerates NetworkInterface BEFORE ConnectivityManager.activeNetwork
      * because when the Host runs Mobile Data + Mobile Hotspot simultaneously,
-     * activeNetwork points at cellular (rmnet*) rather than the softAP (swlan*/ap*) interface.
+     * activeNetwork points at cellular (rmnet*) rather than the softAP (swlan* or ap*) interface.
      */
     fun getLocalLanIpv4(context: Context): String? {
         data class Candidate(val priority: Int, val ip: String)

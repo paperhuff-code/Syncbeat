@@ -566,7 +566,8 @@ private class ActiveConnection(
 
         try {
             while (!closed.get()) {
-                val line = reader.readLine() ?: run {
+                val line = reader.readLine()
+                if (line == null) {
                     onClosed("Peer closed connection")
                     break
                 }

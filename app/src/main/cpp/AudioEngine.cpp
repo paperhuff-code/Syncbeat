@@ -414,7 +414,7 @@ int32_t AudioEngine::startClientPlayback(const char* hostIp, int hostUdpPort, ui
     stopInternal();
 
     if (hostIp == nullptr || hostUdpPort <= 0 || hostUdpPort > 65535) {
-        return static_cast<int32_t>(oboe::Result::ErrorInvalidArgument);
+        return static_cast<int32_t>(oboe::Result::ErrorIllegalArgument);
     }
 
     sockaddr_in hostAddr{};
@@ -422,7 +422,7 @@ int32_t AudioEngine::startClientPlayback(const char* hostIp, int hostUdpPort, ui
     hostAddr.sin_port = htons(static_cast<uint16_t>(hostUdpPort));
     if (::inet_pton(AF_INET, hostIp, &hostAddr.sin_addr) != 1) {
         __android_log_print(ANDROID_LOG_ERROR, kTag, "Invalid Host IPv4: %s", hostIp);
-        return static_cast<int32_t>(oboe::Result::ErrorInvalidArgument);
+        return static_cast<int32_t>(oboe::Result::ErrorIllegalArgument);
     }
 
     int udpFd = -1;
