@@ -22,16 +22,24 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -57,10 +65,14 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.syncbeat.app.BuildConfig
+import com.syncbeat.app.data.DeviceRole
+import com.syncbeat.app.net.DiscoveredHost
+import com.syncbeat.app.service.ConnectionState
 import com.syncbeat.app.service.SessionMode
 import com.syncbeat.app.service.ShizukuStatus
 import kotlinx.coroutines.delay
@@ -108,43 +120,89 @@ fun MainScreen(
         ) {
             HeaderSection()
 
-            ShizukuStatusCard(
-                status = state.shizukuStatus,
-                uid = state.shizukuUid,
-                userServiceConnected = state.userServiceConnected,
-                onRequestPermission = viewModel::requestShizukuPermission,
-                onRefresh = viewModel::refreshShizukuState,
+            RoleSelectorCard(
+                selectedRole = state.deviceRole,
+                enabled = state.canSwitchRole,
+                onSelectRole = viewModel::setRole,
             )
 
-            PowerAndPermissionsCard(
-                batteryUnrestricted = state.batteryUnrestricted,
-                notificationsGranted = state.notificationsGranted,
-                onOpenBatterySettings = onOpenBatterySettings,
-                onRequestNotificationPermission = onRequestNotificationPermission,
-            )
+            if (state.deviceRole == DeviceRole.HOST) {
+                ShizukuStatusCard(
+                    status = state.shizukuStatus,
+                    uid = state.shizukuUid,
+                    userServiceConnected = state.userServiceConnected,
+                    onRequestPermission = viewModel::requestShizukuPermission,
+                    onRefresh = viewModel::refreshShizukuState,
+                )
 
-            TargetAppsCard(
-                apps = state.targetApps,
-                enabled = !state.isCapturing && !state.isBusyStarting,
-                onToggleApp = viewModel::toggleApp,
-            )
+                HostNetworkCard(
+                    state = state,
+                    onRefresh = viewModel::refreshNetwork,
+                    onDisconnectClient = viewModel::disconnectPeer,
+                )
 
-            TestBeatCard(
-                isActive = state.isTestBeatActive,
-                onToggle = { enabled ->
-                    if (enabled) onEnsureNotificationPrompt()
-                    viewModel.setTestBeatEnabled(enabled)
-                },
-            )
+                PowerAndPermissionsCard(
+                    batteryUnrestricted = state.batteryUnrestricted,
+                    notificationsGranted = state.notificationsGranted,
+                    onOpenBatterySettings = onOpenBatterySettings,
+                    onRequestNotificationPermission = onRequestNotificationPermission,
+                )
 
-            PlaybackAndCaptureCard(
-                state = state,
-                onStartCapture = {
-                    onEnsureNotificationPrompt()
-                    viewModel.startCapture()
-                },
-                onStopSession = viewModel::stopSession,
-            )
+                TargetAppsCard(
+                    apps = state.targetApps,
+                    enabled = !state.isCapturing && !state.isBusyStarting,
+                    onToggleApp = viewModel::toggleApp,
+                )
+
+                TestBeatCard(
+                    isActive = state.isTestBeatActive,
+                    onToggle = { enabled ->
+                        if (enabled) onEnsureNotificationPrompt()
+                        viewModel.setTestBeatEnabled(enabled)
+                    },
+                )
+
+                PlaybackAndCaptureCard(
+                    state = state,
+                    onStartCapture = {
+                        onEnsureNotificationPrompt()
+                        viewModel.startCapture()
+                    },
+                    onStopSession = viewModel::stopSession,
+                )
+            } else {
+                ClientNetworkCard(
+                    state = state,
+                    onManualIpChange = viewModel::setManualHostIp,
+                    onConnectManual = {
+                        onEnsureNotificationPrompt()
+                        if (!viewModel.connectManualHost()) {
+                            scope.launch {
+                                snackbarHostState.showSnackbar("Enter a valid IPv4 address (e.g. 192.168.43.1)")
+                            }
+                        }
+                    },
+                    onConnectDiscovered = { host ->
+                        onEnsureNotificationPrompt()
+                        viewModel.connectToDiscoveredHost(host)
+                    },
+                    onConnectGateway = { gw ->
+                        onEnsureNotificationPrompt()
+                        viewModel.connectToGateway(gw)
+                    },
+                    onDisconnect = viewModel::disconnectPeer,
+                    onRefresh = viewModel::refreshNetwork,
+                )
+
+                PowerAndPermissionsCard(
+                    batteryUnrestricted = state.batteryUnrestricted,
+                    notificationsGranted = state.notificationsGranted,
+                    onOpenBatterySettings = onOpenBatterySettings,
+                    onRequestNotificationPermission = onRequestNotificationPermission,
+                )
+
+                ClientPlaybackCard(state = state)
+            }
 
             DiagnosticsLogCard(
                 logs = state.logs,
@@ -174,10 +232,59 @@ private fun HeaderSection() {
             color = MaterialTheme.colorScheme.onBackground,
         )
         Text(
-            text = "Phase 2 · Delayed Playback & Screen-Off Service · v${BuildConfig.VERSION_NAME}",
+            text = "Phase 3 · Wi-Fi UDP Streaming & NACK · v${BuildConfig.VERSION_NAME}",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RoleSelectorCard(
+    selectedRole: DeviceRole,
+    enabled: Boolean,
+    onSelectRole: (DeviceRole) -> Unit,
+) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                DeviceRole.entries.forEachIndexed { index, role ->
+                    SegmentedButton(
+                        selected = role == selectedRole,
+                        onClick = { onSelectRole(role) },
+                        enabled = enabled,
+                        shape = SegmentedButtonDefaults.itemShape(
+                            index = index,
+                            count = DeviceRole.entries.size,
+                        ),
+                        label = {
+                            Text(
+                                text = when (role) {
+                                    DeviceRole.HOST -> "Host (Sender)"
+                                    DeviceRole.CLIENT -> "Client (Receiver)"
+                                },
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        },
+                    )
+                }
+            }
+            if (!enabled) {
+                Text(
+                    text = "Stop playback or disconnect before switching role.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = StatusAmber,
+                )
+            }
+        }
     }
 }
 
@@ -207,6 +314,313 @@ private fun StatusBadge(
                 fontWeight = FontWeight.SemiBold,
                 color = color,
             )
+        }
+    }
+}
+
+@Composable
+private fun HostNetworkCard(
+    state: MainUiState,
+    onRefresh: () -> Unit,
+    onDisconnectClient: () -> Unit,
+) {
+    val badgeColor = when (state.connectionState) {
+        ConnectionState.CONNECTED -> StatusGreen
+        ConnectionState.LISTENING -> MaterialTheme.colorScheme.primary
+        else -> StatusAmber
+    }
+    val ipDisplay = when {
+        state.localLanIp != null && state.hostTcpPort > 0 -> "${state.localLanIp}:${state.hostTcpPort}"
+        state.localLanIp != null -> state.localLanIp
+        else -> "No Wi-Fi / Hotspot IP"
+    }
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Network & Pairing",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                StatusBadge(text = state.connectionState.label, color = badgeColor)
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Host LAN / Hotspot IP",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = ipDisplay,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (state.localLanIp != null) MaterialTheme.colorScheme.onSurface else StatusAmber,
+                    )
+                }
+                OutlinedButton(onClick = onRefresh) {
+                    Text(text = "Refresh")
+                }
+            }
+
+            Text(
+                text = "NSD: ${state.nsdStatus} · MulticastLock: ${if (state.multicastLockHeld) "held" else "off"}",
+                style = MaterialTheme.typography.bodySmall,
+                fontFamily = FontFamily.Monospace,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            if (state.localLanIp == null) {
+                Text(
+                    text = "Connect to Wi-Fi or enable Mobile Hotspot, then tap Refresh.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = StatusAmber,
+                )
+            }
+
+            if (state.isConnected) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = StatusGreen.copy(alpha = 0.14f),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Client Connected",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = StatusGreen,
+                            )
+                            Text(
+                                text = "${state.peerDevice ?: "Client"} · ${state.peerIp ?: "?"}",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                        Button(
+                            onClick = onDisconnectClient,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = StatusRed,
+                                contentColor = Color.White,
+                            ),
+                        ) {
+                            Text(text = "Disconnect")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ClientNetworkCard(
+    state: MainUiState,
+    onManualIpChange: (String) -> Unit,
+    onConnectManual: () -> Unit,
+    onConnectDiscovered: (DiscoveredHost) -> Unit,
+    onConnectGateway: (String) -> Unit,
+    onDisconnect: () -> Unit,
+    onRefresh: () -> Unit,
+) {
+    val badgeColor = when (state.connectionState) {
+        ConnectionState.CONNECTED -> StatusGreen
+        ConnectionState.CONNECTING -> StatusAmber
+        ConnectionState.DISCOVERING -> MaterialTheme.colorScheme.primary
+        else -> StatusRed
+    }
+    val gatewayIp = state.wifiGatewayIp
+    val showGatewayChip = !gatewayIp.isNullOrBlank() &&
+        state.discoveredHosts.none { it.hostIp == gatewayIp }
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Pair with Host",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                StatusBadge(text = state.connectionState.label, color = badgeColor)
+            }
+
+            if (state.isConnected || state.isConnecting) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = (if (state.isConnected) StatusGreen else StatusAmber).copy(alpha = 0.14f),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = if (state.isConnected) {
+                                "Host: ${state.peerDevice ?: "SyncBeat Host"} (${state.peerIp ?: "?"})"
+                            } else {
+                                "Connecting to ${state.peerIp ?: "?"}:${state.hostTcpPort}..."
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = "Stream: ${state.clientStreamState} · Wi-Fi socket bound: ${if (state.clientWifiBound) "yes" else "no"}",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Button(
+                            onClick = onDisconnect,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = StatusRed,
+                                contentColor = Color.White,
+                            ),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = if (state.isConnecting) "Cancel Connection" else "Disconnect",
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "NSD: ${state.nsdStatus} · MulticastLock: ${if (state.multicastLockHeld) "held" else "off"}",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = onRefresh) {
+                        Text(text = "Refresh")
+                    }
+                }
+
+                if (state.discoveredHosts.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "Discovered Hosts",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        for (host in state.discoveredHosts) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onConnectDiscovered(host) },
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = host.serviceName,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                        Text(
+                                            text = "${host.hostIp}:${host.port}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    Text(
+                                        text = "Connect",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (showGatewayChip && gatewayIp != null) {
+                    AssistChip(
+                        onClick = { onConnectGateway(gatewayIp) },
+                        label = {
+                            Text(
+                                text = "Gateway / Hotspot ($gatewayIp)",
+                                fontFamily = FontFamily.Monospace,
+                            )
+                        },
+                        colors = AssistChipDefaults.assistChipColors(
+                            containerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                            labelColor = MaterialTheme.colorScheme.primary,
+                        ),
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedTextField(
+                        value = state.manualHostIp,
+                        onValueChange = onManualIpChange,
+                        label = { Text(text = "Manual Host IP") },
+                        placeholder = { Text(text = "192.168.1.x") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                        modifier = Modifier.weight(1f),
+                    )
+                    Button(
+                        onClick = onConnectManual,
+                        enabled = state.manualHostIp.isNotBlank(),
+                    ) {
+                        Text(text = "Connect")
+                    }
+                }
+            }
         }
     }
 }
@@ -313,9 +727,9 @@ private fun PowerAndPermissionsCard(
 
             Text(
                 text = if (batteryUnrestricted) {
-                    "Exempt from Doze / One UI background throttling during screen-off playback."
+                    "Exempt from Doze / One UI background throttling during screen-off streaming."
                 } else {
-                    "Set SyncBeat to Unrestricted on One UI so playback survives screen lock."
+                    "Set SyncBeat to Unrestricted on One UI so Wi-Fi audio survives screen lock."
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -457,7 +871,7 @@ private fun TestBeatCard(
                     fontWeight = FontWeight.SemiBold,
                 )
                 Text(
-                    text = "3 ms Hann-windowed 1.5 kHz click every 500 ms · works without Shizuku (stops active capture).",
+                    text = "Monotonic 5 ms producer feeding local Oboe + UDP stream to paired Client (stops active capture).",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -495,22 +909,11 @@ private fun PlaybackAndCaptureCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "Delayed Playback",
+                    text = "Host Playback & Stream",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
                 )
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant,
-                ) {
-                    Text(
-                        text = "48 kHz · 16-bit Stereo",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                    )
-                }
+                FormatPill()
             }
 
             if (isActive) {
@@ -546,50 +949,14 @@ private fun PlaybackAndCaptureCard(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
 
-            if (state.isCapturing) {
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = StatusGreen.copy(alpha = 0.14f),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(
-                        text = "ROUTE_FLAG_LOOP_BACK active — audio plays back locally via Oboe with 150 ms delay (no audio focus requested).",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = StatusGreen,
-                        modifier = Modifier.padding(10.dp),
-                    )
-                }
-            }
-
             AudioMeterBar(rmsDb = state.rmsDb, rmsAmplitude = state.rmsAmplitude)
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                MetricTile(
-                    label = "Non-Zero Frames",
-                    value = String.format(Locale.US, "%,d", state.nonZeroFrames),
-                    color = if (state.nonZeroFrames > 0L) StatusGreen else MaterialTheme.colorScheme.onSurface,
-                )
-                MetricTile(
-                    label = "Total Frames",
-                    value = String.format(Locale.US, "%,d", state.totalFrames),
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-                MetricTile(
-                    label = "Elapsed",
-                    value = String.format(Locale.US, "%.1f s", state.elapsedMs / 1_000.0),
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
                 val fillColor = when {
-                    !state.isCapturing -> MaterialTheme.colorScheme.onSurface
+                    !isActive -> MaterialTheme.colorScheme.onSurface
                     state.isPrimed && state.bufferFillMs in 120.0..190.0 -> StatusGreen
                     else -> StatusAmber
                 }
@@ -600,11 +967,7 @@ private fun PlaybackAndCaptureCard(
                 }
                 MetricTile(
                     label = "Buffer Fill",
-                    value = if (state.isCapturing) {
-                        String.format(Locale.US, "%.1f ms", state.bufferFillMs)
-                    } else {
-                        "—"
-                    },
+                    value = if (isActive) String.format(Locale.US, "%.1f ms", state.bufferFillMs) else "—",
                     color = fillColor,
                 )
                 MetricTile(
@@ -614,29 +977,54 @@ private fun PlaybackAndCaptureCard(
                 )
                 MetricTile(
                     label = "Rate / Burst",
-                    value = if (state.oboeSampleRate > 0L) {
-                        "${state.oboeSampleRate} / ${state.oboeFramesPerBurst}"
-                    } else {
-                        "—"
-                    },
+                    value = if (state.oboeSampleRate > 0L) "${state.oboeSampleRate} / ${state.oboeFramesPerBurst}" else "—",
                     color = MaterialTheme.colorScheme.onSurface,
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                MetricTile(
+                    label = "UDP Sent",
+                    value = String.format(Locale.US, "%,d", state.packetsSent),
+                    color = if (state.packetsSent > 0L) StatusGreen else MaterialTheme.colorScheme.onSurface,
+                )
+                MetricTile(
+                    label = "NACK Reqs",
+                    value = state.nackRequests.toString(),
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                MetricTile(
+                    label = "Resent",
+                    value = state.nackPacketsResent.toString(),
+                    color = if (state.nackPacketsResent > 0L) StatusAmber else MaterialTheme.colorScheme.onSurface,
+                )
+                MetricTile(
+                    label = "TX Err",
+                    value = state.udpSendErrors.toString(),
+                    color = if (state.udpSendErrors > 0L) StatusRed else MaterialTheme.colorScheme.onSurface,
                 )
             }
 
             Text(
                 text = String.format(
                     Locale.US,
-                    "Primed: %s · Re-primes: %d · Trims: %d · Drops: %d · WakeLock: %s",
+                    "Primed: %s · Re-primes: %d · Trims: %d · NonZero: %,d / %,d · Elapsed: %.1fs",
                     if (state.isPrimed) "yes" else "no",
                     state.reprimeCount,
                     state.trimCount,
-                    state.overflowDroppedFrames,
-                    if (state.wakeLockHeld) "held" else "off",
+                    state.nonZeroFrames,
+                    state.totalFrames,
+                    state.elapsedMs / 1_000.0,
                 ),
                 style = MaterialTheme.typography.labelSmall,
                 fontFamily = FontFamily.Monospace,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+
+            LocksSummaryLine(state = state)
 
             if (state.streamInfo != "Idle") {
                 Text(
@@ -648,6 +1036,161 @@ private fun PlaybackAndCaptureCard(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun ClientPlaybackCard(state: MainUiState) {
+    val isPlaying = state.isClientPlaying
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Client Playback & UDP",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                FormatPill()
+            }
+
+            Text(
+                text = state.statusSummary,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            AudioMeterBar(rmsDb = state.rmsDb, rmsAmplitude = state.rmsAmplitude)
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                val fillColor = when {
+                    !isPlaying -> MaterialTheme.colorScheme.onSurface
+                    state.isPrimed && state.bufferFillMs in 115.0..235.0 -> StatusGreen
+                    else -> StatusAmber
+                }
+                val xrunColor = when {
+                    state.xRunCount > 0L -> StatusRed
+                    isPlaying -> StatusGreen
+                    else -> MaterialTheme.colorScheme.onSurface
+                }
+                MetricTile(
+                    label = "Buffer Fill",
+                    value = if (isPlaying) String.format(Locale.US, "%.1f ms", state.bufferFillMs) else "—",
+                    color = fillColor,
+                )
+                MetricTile(
+                    label = "Oboe XRuns",
+                    value = state.xRunCount.toString(),
+                    color = xrunColor,
+                )
+                MetricTile(
+                    label = "Rate / Burst",
+                    value = if (state.oboeSampleRate > 0L) "${state.oboeSampleRate} / ${state.oboeFramesPerBurst}" else "—",
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                MetricTile(
+                    label = "Received",
+                    value = String.format(Locale.US, "%,d", state.packetsReceived),
+                    color = if (state.packetsReceived > 0L) StatusGreen else MaterialTheme.colorScheme.onSurface,
+                )
+                MetricTile(
+                    label = "Missing",
+                    value = state.packetsMissingDetected.toString(),
+                    color = if (state.packetsMissingDetected > 0L) StatusAmber else MaterialTheme.colorScheme.onSurface,
+                )
+                MetricTile(
+                    label = "NACK Recv",
+                    value = state.packetsRecoveredNack.toString(),
+                    color = if (state.packetsRecoveredNack > 0L) StatusGreen else MaterialTheme.colorScheme.onSurface,
+                )
+                MetricTile(
+                    label = "Drops",
+                    value = state.packetsUnrecoveredDropped.toString(),
+                    color = if (state.packetsUnrecoveredDropped > 0L) StatusRed else MaterialTheme.colorScheme.onSurface,
+                )
+            }
+
+            Text(
+                text = String.format(
+                    Locale.US,
+                    "Primed: %s · NACK Sent: %d · OOO: %d · Late/Dup: %d · Held: %d · Re-primes: %d · Trims: %d",
+                    if (state.isPrimed) "yes" else "no",
+                    state.nackRequests,
+                    state.outOfOrderPackets,
+                    state.lateOrDuplicatePackets,
+                    state.jitterHeldPackets,
+                    state.reprimeCount,
+                    state.trimCount,
+                ),
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = FontFamily.Monospace,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            LocksSummaryLine(state = state)
+
+            if (state.streamInfo != "Idle") {
+                Text(
+                    text = state.streamInfo,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 10.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun LocksSummaryLine(state: MainUiState) {
+    Text(
+        text = String.format(
+            Locale.US,
+            "WakeLock: %s · Wi-Fi LL: %s · Multicast: %s · SID: %d",
+            if (state.wakeLockHeld) "held" else "off",
+            if (state.wifiLowLatencyHeld) "held" else "off",
+            if (state.multicastLockHeld) "held" else "off",
+            state.activeSessionId,
+        ),
+        style = MaterialTheme.typography.labelSmall,
+        fontFamily = FontFamily.Monospace,
+        color = if (state.wakeLockHeld && state.wifiLowLatencyHeld) StatusGreen else MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+}
+
+@Composable
+private fun FormatPill() {
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+    ) {
+        Text(
+            text = "48 kHz · 16-bit Stereo",
+            style = MaterialTheme.typography.labelSmall,
+            fontFamily = FontFamily.Monospace,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+        )
     }
 }
 
@@ -829,7 +1372,10 @@ private fun DiagnosticsLogCard(
                                     color = when {
                                         "ERROR" in line || "FAILED" in line -> Color(0xFFFCA5A5)
                                         "WARN" in line -> Color(0xFFFCD34D)
-                                        "Oboe stats:" in line || "Pipe writer:" in line -> Color(0xFF86EFAC)
+                                        "Host stats:" in line ||
+                                            "Client stats:" in line ||
+                                            "Oboe stats:" in line ||
+                                            "Pipe writer:" in line -> Color(0xFF86EFAC)
                                         else -> Color(0xFFD1D5DB)
                                     },
                                 )

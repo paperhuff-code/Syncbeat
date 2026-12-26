@@ -31,7 +31,21 @@ class DelayController {
 public:
     static constexpr size_t kTargetDelayFrames = 7200; // 150 ms @ 48 kHz
     static constexpr size_t kMaxBufferFrames = 10080;  // 210 ms @ 48 kHz
+    static constexpr size_t kClientMaxBufferFrames = 12000; // 250 ms @ 48 kHz
     static constexpr size_t kTrimFadeFrames = 240;     // 5 ms crossfade @ 48 kHz
+
+    void configure(size_t targetDelayFrames, size_t maxBufferFrames) {
+        targetDelayFrames_ = std::max<size_t>(kTrimFadeFrames * 2, targetDelayFrames);
+        maxBufferFrames_ = std::max<size_t>(targetDelayFrames_ + kTrimFadeFrames, maxBufferFrames);
+    }
+
+    size_t targetDelayFrames() const {
+        return targetDelayFrames_;
+    }
+
+    size_t maxBufferFrames() const {
+        return maxBufferFrames_;
+    }
 
     void reset() {
         primed_.store(false, std::memory_order_relaxed);
@@ -96,7 +110,7 @@ public:
             }
 
             if (!primed_.load(std::memory_order_relaxed)) {
-                if (ring.availableToReadConsumer() >= kTargetDelayFrames) {
+                if (ring.availableToReadConsumer() >= targetDelayFrames_) {
                     primed_.store(true, std::memory_order_relaxed);
                     if (hasPrimedOnce_) {
                         reprimeCount_.fetch_add(1, std::memory_order_relaxed);
@@ -113,8 +127,8 @@ public:
             }
 
             const size_t avail = ring.availableToReadConsumer();
-            if (avail > kMaxBufferFrames) {
-                trimSkipFrames_ = avail - kTargetDelayFrames;
+            if (avail > maxBufferFrames_) {
+                trimSkipFrames_ = avail - targetDelayFrames_;
                 trimFadeIndex_ = 0;
                 trimActive_ = true;
                 trimCount_.fetch_add(1, std::memory_order_relaxed);
@@ -132,7 +146,7 @@ public:
             }
 
             if (avail < remaining) {
-                // Pipe paused and buffer drained: fade remaining frames cleanly to silence,
+                // Pipe paused or stream drained: fade remaining frames cleanly to silence,
                 // zero-fill the tail, and drop back to priming until frames resume.
                 const size_t readCount = ring.read(outStereo + frameIdx * 2, avail);
                 const float denom = static_cast<float>(readCount + 1);
@@ -157,6 +171,8 @@ public:
     }
 
 private:
+    size_t targetDelayFrames_ = kTargetDelayFrames;
+    size_t maxBufferFrames_ = kMaxBufferFrames;
     std::atomic<bool> primed_{false};
     bool hasPrimedOnce_ = false;
     bool trimActive_ = false;

@@ -11,6 +11,12 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.wifi.WifiManager
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
@@ -23,6 +29,16 @@ import com.syncbeat.app.BuildConfig
 import com.syncbeat.app.MainActivity
 import com.syncbeat.app.R
 import com.syncbeat.app.audio.NativeAudioEngine
+import com.syncbeat.app.data.DeviceRole
+import com.syncbeat.app.data.SyncBeatPrefs
+import com.syncbeat.app.net.ClientControlConnection
+import com.syncbeat.app.net.ClientPeerInfo
+import com.syncbeat.app.net.ControlProtocol
+import com.syncbeat.app.net.DiscoveredHost
+import com.syncbeat.app.net.HostControlServer
+import com.syncbeat.app.net.HostSessionInfo
+import com.syncbeat.app.net.NetworkUtils
+import com.syncbeat.app.net.NsdHelper
 import com.syncbeat.app.shizuku.AudioCaptureUserService
 import com.syncbeat.app.shizuku.IAudioCaptureCallback
 import com.syncbeat.app.shizuku.IAudioCaptureService
@@ -42,6 +58,7 @@ import kotlinx.coroutines.launch
 import rikka.shizuku.Shizuku
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 enum class ShizukuStatus(val label: String) {
@@ -54,15 +71,37 @@ enum class SessionMode(val label: String) {
     IDLE("Idle"),
     CAPTURING("Capturing (150 ms delay)"),
     TEST_BEAT("Test Beat (120 BPM)"),
+    CLIENT_PLAYING("Client Playback (150 ms)"),
+}
+
+enum class ConnectionState(val label: String) {
+    DISCONNECTED("Disconnected"),
+    LISTENING("Listening"),
+    DISCOVERING("Discovering"),
+    CONNECTING("Connecting..."),
+    CONNECTED("Connected"),
 }
 
 data class ServiceSessionState(
+    val deviceRole: DeviceRole = DeviceRole.HOST,
     val shizukuStatus: ShizukuStatus = ShizukuStatus.NOT_RUNNING,
     val shizukuUid: Int? = null,
     val userServiceConnected: Boolean = false,
     val sessionMode: SessionMode = SessionMode.IDLE,
     val isBusyStarting: Boolean = false,
+    val connectionState: ConnectionState = ConnectionState.DISCONNECTED,
+    val localLanIp: String? = null,
+    val wifiGatewayIp: String? = null,
+    val hostTcpPort: Int = 0,
+    val peerIp: String? = null,
+    val peerDevice: String? = null,
+    val nsdStatus: String = "Off",
+    val discoveredHosts: List<DiscoveredHost> = emptyList(),
+    val clientStreamState: String = ControlProtocol.STATE_IDLE,
+    val clientWifiBound: Boolean = false,
     val wakeLockHeld: Boolean = false,
+    val wifiLowLatencyHeld: Boolean = false,
+    val multicastLockHeld: Boolean = false,
     val statusSummary: String = "Idle",
     val rmsAmplitude: Double = 0.0,
     val rmsDb: Double = -96.0,
@@ -79,13 +118,29 @@ data class ServiceSessionState(
     val isPrimed: Boolean = false,
     val streamInfo: String = "Idle",
     val lastErrorCode: Long = 0L,
+    val activeSessionId: Int = 0,
+    val packetsSent: Long = 0L,
+    val packetsReceived: Long = 0L,
+    val packetsMissingDetected: Long = 0L,
+    val packetsRecoveredNack: Long = 0L,
+    val packetsUnrecoveredDropped: Long = 0L,
+    val nackRequests: Long = 0L,
+    val nackPacketsResent: Long = 0L,
+    val outOfOrderPackets: Long = 0L,
+    val lateOrDuplicatePackets: Long = 0L,
+    val udpSendErrors: Long = 0L,
+    val jitterHeldPackets: Long = 0L,
     val logs: List<String> = emptyList(),
 )
 
 /**
- * Foreground Service (mediaPlayback) owning active Shizuku pipe capture,
- * the C++ Oboe delayed playback / 120 BPM test beat engine, PARTIAL_WAKE_LOCK,
- * and diagnostic logs so active sessions survive screen lock and app switching.
+ * Foreground Service (mediaPlayback) owning:
+ * - Host: Shizuku AudioPolicy pipe capture (unchanged Phase 1/2 setup), Oboe playback,
+ *   TCP control server (:48210), NSD advertising, and C++ 5 ms UDP/NACK streaming (:48212).
+ * - Client: Zero-Shizuku NSD discovery / hotspot gateway / manual IP pairing, Wi-Fi-bound
+ *   TCP + UDP sockets (:48211), and C++ JitterBuffer + Oboe playback.
+ * - One UI screen-off locks: PARTIAL_WAKE_LOCK + WIFI_MODE_FULL_LOW_LATENCY during active
+ *   sessions, and MulticastLock strictly while NSD advertise/discover is active.
  */
 class SyncBeatService : Service() {
 
@@ -100,6 +155,9 @@ class SyncBeatService : Service() {
     private val userServiceBound = AtomicBoolean(false)
     private val sessionGeneration = AtomicLong(0L)
     private val stopInProgress = AtomicBoolean(false)
+    private val isTearingDown = AtomicBoolean(false)
+    private val uiVisible = AtomicBoolean(false)
+    private val currentHostSessionId = AtomicInteger(0)
 
     @Volatile
     private var captureService: IAudioCaptureService? = null
@@ -110,19 +168,55 @@ class SyncBeatService : Service() {
     @Volatile
     private var pendingCaptureGeneration: Long = -1L
 
+    @Volatile
+    private var connectedClient: ClientPeerInfo? = null
+
+    @Volatile
+    private var connectedHost: HostSessionInfo? = null
+
+    @Volatile
+    private var activeClientConnId: Long = -1L
+
+    @Volatile
+    private var networkCallbackRegistered = false
+
     private var telemetryJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
+    private var connectivityManager: ConnectivityManager? = null
+
+    private lateinit var prefs: SyncBeatPrefs
     private lateinit var userServiceArgs: Shizuku.UserServiceArgs
+    private lateinit var nsdHelper: NsdHelper
+    private lateinit var hostControlServer: HostControlServer
+    private lateinit var clientControlConnection: ClientControlConnection
 
     private val _state = MutableStateFlow(ServiceSessionState())
     val state: StateFlow<ServiceSessionState> = _state.asStateFlow()
 
+    private val wifiNetworkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            refreshNetworkInfo()
+        }
+
+        override fun onLost(network: Network) {
+            refreshNetworkInfo()
+        }
+
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+            refreshNetworkInfo()
+        }
+    }
+
     private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
+        if (_state.value.deviceRole != DeviceRole.HOST) return@OnBinderReceivedListener
         appendAppLog("Shizuku binder received")
         refreshShizukuState()
     }
 
     private val binderDeadListener = Shizuku.OnBinderDeadListener {
+        if (_state.value.deviceRole != DeviceRole.HOST) return@OnBinderDeadListener
         appendAppLog("Shizuku binder died")
         captureService = null
         userServiceBound.set(false)
@@ -137,12 +231,18 @@ class SyncBeatService : Service() {
             )
         }
         if (wasCapturing) {
-            stopSession(reason = "Shizuku binder died", stopSelfAfter = true, notifyUserService = false)
+            stopHostAudioSession(
+                reason = "Shizuku binder died",
+                stopSelfIfIdle = true,
+                notifyUserService = false,
+                notifyPeerStopped = true,
+            )
         }
     }
 
     private val permissionResultListener =
         Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
+            if (_state.value.deviceRole != DeviceRole.HOST) return@OnRequestPermissionResultListener
             if (requestCode == SHIZUKU_PERMISSION_REQUEST_CODE) {
                 val granted = grantResult == PackageManager.PERMISSION_GRANTED
                 appendAppLog("Shizuku permission result: granted=$granted (code=$grantResult)")
@@ -177,7 +277,12 @@ class SyncBeatService : Service() {
                 }
             } else if (current.sessionMode == SessionMode.CAPTURING || current.isBusyStarting) {
                 appendAppLog("Capture service reported stopped: $summaryText")
-                stopSession(reason = summaryText, stopSelfAfter = true, notifyUserService = false)
+                stopHostAudioSession(
+                    reason = summaryText,
+                    stopSelfIfIdle = true,
+                    notifyUserService = false,
+                    notifyPeerStopped = true,
+                )
             }
         }
     }
@@ -188,7 +293,12 @@ class SyncBeatService : Service() {
                 appendAppLog("ERROR: UserService connected with null/dead IBinder")
                 _state.update { it.copy(userServiceConnected = false) }
                 if (pendingCapturePackages != null) {
-                    stopSession(reason = "UserService binder invalid", stopSelfAfter = true, notifyUserService = false)
+                    stopHostAudioSession(
+                        reason = "UserService binder invalid",
+                        stopSelfIfIdle = true,
+                        notifyUserService = false,
+                        notifyPeerStopped = true,
+                    )
                 }
                 return
             }
@@ -214,13 +324,21 @@ class SyncBeatService : Service() {
             val wasCapturing = _state.value.sessionMode == SessionMode.CAPTURING || _state.value.isBusyStarting
             _state.update { it.copy(userServiceConnected = false) }
             if (wasCapturing) {
-                stopSession(reason = "UserService disconnected", stopSelfAfter = true, notifyUserService = false)
+                stopHostAudioSession(
+                    reason = "UserService disconnected",
+                    stopSelfIfIdle = true,
+                    notifyUserService = false,
+                    notifyPeerStopped = true,
+                )
             }
         }
     }
 
     override fun onCreate() {
         super.onCreate()
+        prefs = SyncBeatPrefs(this)
+        val initialRole = prefs.deviceRole
+
         userServiceArgs = Shizuku.UserServiceArgs(
             ComponentName(this, AudioCaptureUserService::class.java),
         )
@@ -237,18 +355,62 @@ class SyncBeatService : Service() {
             setReferenceCounted(false)
         }
 
+        val wifiManager = applicationContext.getSystemService(WifiManager::class.java)
+        wifiLock = wifiManager?.createWifiLock(
+            WifiManager.WIFI_MODE_FULL_LOW_LATENCY,
+            WIFI_LOCK_TAG,
+        )?.apply {
+            setReferenceCounted(false)
+        }
+        multicastLock = wifiManager?.createMulticastLock(MULTICAST_LOCK_TAG)?.apply {
+            setReferenceCounted(false)
+        }
+
+        nsdHelper = NsdHelper(
+            context = this,
+            onMulticastLockNeeded = ::setMulticastLockHeld,
+            onLog = ::appendAppLog,
+        )
+
+        hostControlServer = HostControlServer(
+            scope = serviceScope,
+            onLog = ::appendAppLog,
+            onClientAccepted = ::handleHostClientAccepted,
+            onClientDisconnected = ::handleHostClientDisconnected,
+        )
+
+        clientControlConnection = ClientControlConnection(
+            context = this,
+            scope = serviceScope,
+            onLog = ::appendAppLog,
+            onConnected = ::handleClientConnected,
+            onStreamState = ::handleClientStreamState,
+            onDisconnected = ::handleClientDisconnected,
+        )
+
+        connectivityManager = getSystemService(ConnectivityManager::class.java)
+        registerWifiCallback()
+
         createNotificationChannel()
+        _state.update { it.copy(deviceRole = initialRole) }
         appendAppLog(
             "SyncBeat v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE}) ready " +
-                "(SDK ${Build.VERSION.SDK_INT}, ${Build.MANUFACTURER} ${Build.MODEL})",
+                "[role=${initialRole.name}] (SDK ${Build.VERSION.SDK_INT}, ${Build.MANUFACTURER} ${Build.MODEL})",
         )
-        registerShizukuListeners()
-        refreshShizukuState()
+        refreshNetworkInfo()
+
+        if (initialRole == DeviceRole.HOST) {
+            registerShizukuListeners()
+            refreshShizukuState()
+        } else {
+            appendAppLog("Client mode active: Shizuku skipped")
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder = localBinder
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        isTearingDown.set(false)
         when (intent?.action) {
             ACTION_START_CAPTURE -> {
                 val packages = intent.getStringArrayExtra(EXTRA_PACKAGE_NAMES)
@@ -272,7 +434,30 @@ class SyncBeatService : Service() {
             }
 
             ACTION_STOP -> {
-                stopSession(reason = "Stop requested", stopSelfAfter = true, notifyUserService = true)
+                if (_state.value.deviceRole == DeviceRole.HOST) {
+                    stopHostAudioSession(
+                        reason = "Stop requested",
+                        stopSelfIfIdle = true,
+                        notifyUserService = true,
+                        notifyPeerStopped = true,
+                    )
+                } else {
+                    disconnectPeer(reason = "Stop requested")
+                }
+            }
+
+            ACTION_CONNECT_CLIENT -> {
+                val hostIp = intent.getStringExtra(EXTRA_HOST_IP)?.trim().orEmpty()
+                val hostPort = intent.getIntExtra(EXTRA_HOST_PORT, ControlProtocol.DEFAULT_TCP_PORT)
+                promoteToForeground(
+                    title = "SyncBeat · Connecting",
+                    text = "Connecting to $hostIp:$hostPort...",
+                )
+                startClientConnect(hostIp, hostPort)
+            }
+
+            ACTION_DISCONNECT -> {
+                disconnectPeer(reason = "Disconnect requested")
             }
         }
         return START_NOT_STICKY
@@ -280,6 +465,7 @@ class SyncBeatService : Service() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         appendAppLog("Task swiped away; tearing down immediately")
+        isTearingDown.set(true)
         teardownSynchronously(reason = "App swiped away")
         unbindUserServiceSafely()
         stopSelf()
@@ -287,11 +473,130 @@ class SyncBeatService : Service() {
     }
 
     override fun onDestroy() {
+        isTearingDown.set(true)
         teardownSynchronously(reason = "Service destroyed")
+        unregisterWifiCallback()
         unbindUserServiceSafely()
         unregisterShizukuListeners()
+        nsdHelper.shutdown()
         serviceScope.cancel()
         super.onDestroy()
+    }
+
+    fun onUiVisibilityChanged(visible: Boolean) {
+        uiVisible.set(visible)
+        if (visible) {
+            refreshNetworkInfo()
+        }
+        updatePairingActivity()
+    }
+
+    fun setDeviceRole(newRole: DeviceRole): Boolean {
+        val s = _state.value
+        if (s.deviceRole == newRole) return true
+        val busy = s.sessionMode != SessionMode.IDLE ||
+            s.isBusyStarting ||
+            connectedClient != null ||
+            connectedHost != null ||
+            s.connectionState == ConnectionState.CONNECTING
+        if (busy) {
+            appendAppLog("Stop or Disconnect before switching role")
+            return false
+        }
+
+        prefs.deviceRole = newRole
+        nsdHelper.stopAdvertising()
+        nsdHelper.stopDiscovery()
+        hostControlServer.stop(blocking = false)
+        clientControlConnection.disconnect(reason = "Role changed", blocking = false)
+        stopHostUdpQuietly()
+        closeClientUdpQuietly()
+
+        _state.update {
+            it.copy(
+                deviceRole = newRole,
+                connectionState = ConnectionState.DISCONNECTED,
+                hostTcpPort = 0,
+                peerIp = null,
+                peerDevice = null,
+                nsdStatus = "Off",
+                discoveredHosts = emptyList(),
+                clientStreamState = ControlProtocol.STATE_IDLE,
+                clientWifiBound = false,
+                statusSummary = "Idle",
+                shizukuStatus = if (newRole == DeviceRole.HOST) it.shizukuStatus else ShizukuStatus.NOT_RUNNING,
+                shizukuUid = if (newRole == DeviceRole.HOST) it.shizukuUid else null,
+                userServiceConnected = if (newRole == DeviceRole.HOST) it.userServiceConnected else false,
+            )
+        }
+
+        appendAppLog("Switched role to ${newRole.name}")
+        if (newRole == DeviceRole.HOST) {
+            registerShizukuListeners()
+            refreshShizukuState()
+        } else {
+            unregisterShizukuListeners()
+            unbindUserServiceSafely()
+        }
+        refreshNetworkInfo()
+        updatePairingActivity()
+        return true
+    }
+
+    fun refreshNetworkInfo() {
+        val lanIp = runCatching { NetworkUtils.getLocalLanIpv4(this) }.getOrNull()
+        val gatewayIp = runCatching { NetworkUtils.getWifiGatewayIpv4(this) }.getOrNull()
+        _state.update {
+            it.copy(
+                localLanIp = lanIp,
+                wifiGatewayIp = gatewayIp,
+            )
+        }
+    }
+
+    fun restartPairingDiscovery() {
+        refreshNetworkInfo()
+        if (_state.value.deviceRole == DeviceRole.HOST) {
+            if (connectedClient == null) {
+                nsdHelper.stopAdvertising()
+                updatePairingActivity()
+            }
+        } else {
+            if (connectedHost == null && _state.value.connectionState != ConnectionState.CONNECTING) {
+                nsdHelper.stopDiscovery()
+                updatePairingActivity()
+            }
+        }
+    }
+
+    fun disconnectPeer(reason: String) {
+        if (_state.value.deviceRole == DeviceRole.HOST) {
+            val hadClient = connectedClient != null
+            if (hadClient) {
+                appendAppLog("Disconnecting Client ($reason)")
+            }
+            connectedClient = null
+            hostControlServer.disconnectClient(reason = reason, blocking = false)
+            clearHostUdpTargetQuietly()
+            stopHostUdpQuietly()
+            _state.update {
+                it.copy(
+                    connectionState = ConnectionState.DISCONNECTED,
+                    peerIp = null,
+                    peerDevice = null,
+                    activeSessionId = 0,
+                )
+            }
+            stopHostAudioSession(
+                reason = reason,
+                stopSelfIfIdle = !uiVisible.get(),
+                notifyUserService = true,
+                notifyPeerStopped = false,
+            )
+            updatePairingActivity()
+        } else {
+            handleClientTeardown(reason = reason, blocking = false)
+        }
     }
 
     fun appendAppLog(message: String) {
@@ -306,6 +611,8 @@ class SyncBeatService : Service() {
     }
 
     fun refreshShizukuState() {
+        if (_state.value.deviceRole != DeviceRole.HOST) return
+
         val alive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
         if (!alive) {
             _state.update {
@@ -355,6 +662,8 @@ class SyncBeatService : Service() {
     }
 
     fun requestShizukuPermission() {
+        if (_state.value.deviceRole != DeviceRole.HOST) return
+
         val alive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
         if (!alive) {
             appendAppLog("Cannot request permission: Shizuku is not running")
@@ -383,17 +692,226 @@ class SyncBeatService : Service() {
         }
     }
 
+    private fun updatePairingActivity() {
+        if (isTearingDown.get()) return
+        val role = _state.value.deviceRole
+        if (role == DeviceRole.HOST) {
+            nsdHelper.stopDiscovery()
+            if (connectedClient != null) {
+                nsdHelper.stopAdvertising()
+                _state.update {
+                    it.copy(
+                        connectionState = ConnectionState.CONNECTED,
+                        nsdStatus = "Paused (paired)",
+                    )
+                }
+                return
+            }
+
+            if (uiVisible.get()) {
+                serviceScope.launch {
+                    if (isTearingDown.get() ||
+                        _state.value.deviceRole != DeviceRole.HOST ||
+                        !uiVisible.get() ||
+                        connectedClient != null
+                    ) {
+                        return@launch
+                    }
+                    val port = hostControlServer.start(ControlProtocol.DEFAULT_TCP_PORT)
+                    if (port > 0) {
+                        _state.update {
+                            it.copy(
+                                connectionState = ConnectionState.LISTENING,
+                                hostTcpPort = port,
+                            )
+                        }
+                        if (connectedClient == null && uiVisible.get() && !isTearingDown.get()) {
+                            nsdHelper.startAdvertising(port) { status ->
+                                _state.update { it.copy(nsdStatus = status) }
+                            }
+                        }
+                    } else {
+                        appendAppLog("ERROR: Failed to bind Host TCP control server")
+                        _state.update {
+                            it.copy(
+                                connectionState = ConnectionState.DISCONNECTED,
+                                hostTcpPort = 0,
+                                nsdStatus = "TCP bind failed",
+                            )
+                        }
+                    }
+                }
+            } else {
+                nsdHelper.stopAdvertising()
+                _state.update {
+                    it.copy(
+                        connectionState = if (hostControlServer.isListening) {
+                            ConnectionState.LISTENING
+                        } else {
+                            ConnectionState.DISCONNECTED
+                        },
+                        nsdStatus = "Paused (background)",
+                    )
+                }
+            }
+        } else {
+            nsdHelper.stopAdvertising()
+            if (connectedHost != null || _state.value.connectionState == ConnectionState.CONNECTING) {
+                nsdHelper.stopDiscovery()
+                return
+            }
+
+            if (uiVisible.get()) {
+                val localIp = runCatching { NetworkUtils.getLocalLanIpv4(this) }.getOrNull()
+                _state.update {
+                    it.copy(
+                        connectionState = ConnectionState.DISCOVERING,
+                        localLanIp = localIp,
+                    )
+                }
+                nsdHelper.startDiscovery(
+                    localIp = localIp,
+                    onHostsChanged = { hosts ->
+                        _state.update { it.copy(discoveredHosts = hosts) }
+                    },
+                    onStatus = { status ->
+                        _state.update { it.copy(nsdStatus = status) }
+                    },
+                )
+            } else {
+                nsdHelper.stopDiscovery()
+                _state.update {
+                    it.copy(
+                        connectionState = ConnectionState.DISCONNECTED,
+                        nsdStatus = "Paused (background)",
+                    )
+                }
+            }
+        }
+    }
+
+    private fun handleHostClientAccepted(peer: ClientPeerInfo): Pair<Int, Pair<String, Int>>? {
+        if (isTearingDown.get() || _state.value.deviceRole != DeviceRole.HOST) return null
+
+        val hostUdpPort = try {
+            NativeAudioEngine.startHostUdp(ControlProtocol.DEFAULT_HOST_UDP_PORT)
+        } catch (t: Throwable) {
+            appendAppLog("ERROR starting Host UDP: ${t.javaClass.simpleName}: ${t.message}")
+            return null
+        }
+        if (hostUdpPort <= 0) {
+            appendAppLog("ERROR: Host UDP bind failed")
+            return null
+        }
+
+        val activeMode = _state.value.sessionMode
+        val activeSid = currentHostSessionId.get()
+        val streamState = when (activeMode) {
+            SessionMode.CAPTURING -> ControlProtocol.STATE_STARTED_CAPTURE
+            SessionMode.TEST_BEAT -> ControlProtocol.STATE_STARTED_TEST_BEAT
+            else -> ControlProtocol.STATE_IDLE
+        }
+
+        val okTarget = runCatching {
+            NativeAudioEngine.setHostUdpTarget(activeSid, peer.clientIp, peer.clientUdpPort)
+        }.getOrDefault(false)
+        if (!okTarget) {
+            appendAppLog("ERROR: Failed to configure Host UDP target ${peer.clientIp}:${peer.clientUdpPort}")
+            return null
+        }
+
+        connectedClient = peer
+        nsdHelper.stopAdvertising()
+
+        // Ensure foreground + locks survive screen lock even before Capture/Test Beat starts.
+        runCatching {
+            promoteToForeground(
+                title = when (activeMode) {
+                    SessionMode.CAPTURING -> "SyncBeat · Streaming Capture"
+                    SessionMode.TEST_BEAT -> "SyncBeat · Streaming Test Beat"
+                    else -> "SyncBeat · Client Connected"
+                },
+                text = "Paired with ${peer.peerDevice} (${peer.clientIp})",
+            )
+        }.onFailure {
+            appendAppLog("WARN: Could not promote Host to foreground on TCP accept: ${it.javaClass.simpleName}: ${it.message}")
+        }
+        acquireSessionLocks()
+
+        _state.update {
+            it.copy(
+                connectionState = ConnectionState.CONNECTED,
+                peerIp = peer.clientIp,
+                peerDevice = peer.peerDevice,
+                nsdStatus = "Paused (paired)",
+                activeSessionId = activeSid,
+            )
+        }
+        return hostUdpPort to (streamState to if (streamState == ControlProtocol.STATE_IDLE) 0 else activeSid)
+    }
+
+    private fun handleHostClientDisconnected(connectionId: Long, reason: String) {
+        val current = connectedClient
+        if (current == null || current.connectionId != connectionId) return
+
+        appendAppLog("Client disconnected (${current.clientIp}): $reason")
+        connectedClient = null
+        clearHostUdpTargetQuietly()
+        stopHostUdpQuietly()
+
+        _state.update {
+            it.copy(
+                connectionState = ConnectionState.DISCONNECTED,
+                peerIp = null,
+                peerDevice = null,
+                activeSessionId = 0,
+            )
+        }
+
+        // Per AGENTS.md & Phase 3 teardown rules: disconnect / 2s heartbeat timeout immediately
+        // stops streaming and unregisters AudioPolicy to restore stock Host playback.
+        stopHostAudioSession(
+            reason = "Client disconnected: $reason",
+            stopSelfIfIdle = !uiVisible.get(),
+            notifyUserService = true,
+            notifyPeerStopped = false,
+        )
+        updatePairingActivity()
+    }
+
+    private fun attachHostTargetIfPaired(sessionId: Int) {
+        val peer = connectedClient
+        runCatching { NativeAudioEngine.setHostSessionId(sessionId) }
+        if (peer != null) {
+            runCatching { NativeAudioEngine.setHostUdpTarget(sessionId, peer.clientIp, peer.clientUdpPort) }
+        }
+    }
+
     private fun startCaptureSession(packages: Array<String>) {
+        if (_state.value.deviceRole != DeviceRole.HOST) {
+            appendAppLog("Start capture ignored in Client mode")
+            return
+        }
         if (packages.isEmpty()) {
             appendAppLog("Start blocked: no target apps selected")
-            stopSession(reason = "No target apps selected", stopSelfAfter = true, notifyUserService = true)
+            stopHostAudioSession(
+                reason = "No target apps selected",
+                stopSelfIfIdle = true,
+                notifyUserService = true,
+                notifyPeerStopped = true,
+            )
             return
         }
 
         refreshShizukuState()
         if (_state.value.shizukuStatus != ShizukuStatus.READY) {
             appendAppLog("Start blocked: Shizuku status is ${_state.value.shizukuStatus.label}")
-            stopSession(reason = "Shizuku not ready", stopSelfAfter = true, notifyUserService = false)
+            stopHostAudioSession(
+                reason = "Shizuku not ready",
+                stopSelfIfIdle = true,
+                notifyUserService = false,
+                notifyPeerStopped = true,
+            )
             return
         }
 
@@ -404,7 +922,7 @@ class SyncBeatService : Service() {
         telemetryJob = null
 
         stopNativeQuietly()
-        acquireWakeLock()
+        acquireSessionLocks()
 
         _state.update {
             it.copy(
@@ -422,6 +940,10 @@ class SyncBeatService : Service() {
                 trimCount = 0L,
                 isPrimed = false,
                 lastErrorCode = 0L,
+                packetsSent = 0L,
+                nackRequests = 0L,
+                nackPacketsResent = 0L,
+                udpSendErrors = 0L,
                 statusSummary = "Binding Shizuku UserService...",
             )
         }
@@ -443,10 +965,11 @@ class SyncBeatService : Service() {
             pendingCaptureGeneration = -1L
             userServiceBound.set(false)
             appendAppLog("ERROR binding UserService:\n${Log.getStackTraceString(t)}")
-            stopSession(
+            stopHostAudioSession(
                 reason = "Bind failed: ${t.javaClass.simpleName}",
-                stopSelfAfter = true,
+                stopSelfIfIdle = true,
                 notifyUserService = false,
+                notifyPeerStopped = true,
             )
         }
     }
@@ -457,7 +980,12 @@ class SyncBeatService : Service() {
 
             val service = captureService ?: run {
                 appendAppLog("ERROR: captureService missing when launching pipe capture")
-                stopSession(reason = "Service unavailable", stopSelfAfter = true, notifyUserService = false)
+                stopHostAudioSession(
+                    reason = "Service unavailable",
+                    stopSelfIfIdle = true,
+                    notifyUserService = false,
+                    notifyPeerStopped = true,
+                )
                 return@launch
             }
 
@@ -465,7 +993,12 @@ class SyncBeatService : Service() {
                 ParcelFileDescriptor.createPipe()
             } catch (t: Throwable) {
                 appendAppLog("ERROR creating PCM pipe:\n${Log.getStackTraceString(t)}")
-                stopSession(reason = "Pipe creation failed", stopSelfAfter = true, notifyUserService = false)
+                stopHostAudioSession(
+                    reason = "Pipe creation failed",
+                    stopSelfIfIdle = true,
+                    notifyUserService = false,
+                    notifyPeerStopped = true,
+                )
                 return@launch
             }
 
@@ -503,10 +1036,11 @@ class SyncBeatService : Service() {
                 val isUserServiceCapturing = runCatching { service.isCapturing }.getOrDefault(false)
                 if (!isUserServiceCapturing) {
                     appendAppLog("Capture service did not enter capturing state; aborting Oboe open")
-                    stopSession(
+                    stopHostAudioSession(
                         reason = "Capture failed to start",
-                        stopSelfAfter = true,
+                        stopSelfIfIdle = true,
                         notifyUserService = false,
+                        notifyPeerStopped = true,
                     )
                     return@launch
                 }
@@ -520,6 +1054,10 @@ class SyncBeatService : Service() {
                     return@launch
                 }
 
+                val sid = NetworkUtils.nextSessionId()
+                currentHostSessionId.set(sid)
+                attachHostTargetIfPaired(sid)
+
                 val readFd = readPfd.detachFd()
                 readFdTransferred = true
                 val openCode = try {
@@ -527,20 +1065,22 @@ class SyncBeatService : Service() {
                 } catch (t: Throwable) {
                     runCatching { ParcelFileDescriptor.adoptFd(readFd).close() }
                     appendAppLog("ERROR loading/starting NativeAudioEngine:\n${Log.getStackTraceString(t)}")
-                    stopSession(
+                    stopHostAudioSession(
                         reason = "Native engine error: ${t.javaClass.simpleName}",
-                        stopSelfAfter = true,
+                        stopSelfIfIdle = true,
                         notifyUserService = true,
+                        notifyPeerStopped = true,
                     )
                     return@launch
                 }
 
                 if (openCode != 0) {
                     appendAppLog("ERROR: Oboe openStream failed with code=$openCode")
-                    stopSession(
+                    stopHostAudioSession(
                         reason = "Oboe open failed ($openCode)",
-                        stopSelfAfter = true,
+                        stopSelfIfIdle = true,
                         notifyUserService = true,
+                        notifyPeerStopped = true,
                     )
                     return@launch
                 }
@@ -552,18 +1092,24 @@ class SyncBeatService : Service() {
                 }
 
                 val streamInfo = NativeAudioEngine.getStreamInfo()
-                appendAppLog("Oboe capture sink opened: $streamInfo")
+                appendAppLog("Oboe capture sink opened (session=$sid): $streamInfo")
                 _state.update {
                     it.copy(
                         sessionMode = SessionMode.CAPTURING,
                         isBusyStarting = false,
                         streamInfo = streamInfo,
+                        activeSessionId = sid,
                     )
+                }
+
+                if (connectedClient != null) {
+                    hostControlServer.sendStreamState(ControlProtocol.STATE_STARTED_CAPTURE, sid)
                 }
 
                 updateNotification(
                     title = "SyncBeat · 150 ms Delay",
-                    text = "Capturing ${packages.size} app(s) @ 48 kHz stereo",
+                    text = "Capturing ${packages.size} app(s) @ 48 kHz stereo" +
+                        (connectedClient?.let { " -> ${it.clientIp}" } ?: ""),
                 )
                 startTelemetryLoop(gen, SessionMode.CAPTURING)
             } catch (t: Throwable) {
@@ -572,10 +1118,11 @@ class SyncBeatService : Service() {
                     runCatching { NativeAudioEngine.stop() }
                 }
                 if (sessionGeneration.get() == gen) {
-                    stopSession(
+                    stopHostAudioSession(
                         reason = "Start failed: ${t.javaClass.simpleName}",
-                        stopSelfAfter = true,
+                        stopSelfIfIdle = true,
                         notifyUserService = true,
+                        notifyPeerStopped = true,
                     )
                 }
             } finally {
@@ -587,6 +1134,8 @@ class SyncBeatService : Service() {
     }
 
     private fun startTestBeatSession() {
+        if (_state.value.deviceRole != DeviceRole.HOST) return
+
         val gen = sessionGeneration.incrementAndGet()
         pendingCapturePackages = null
         pendingCaptureGeneration = -1L
@@ -600,7 +1149,7 @@ class SyncBeatService : Service() {
             notifyUserServiceStopIfActive()
         }
 
-        acquireWakeLock()
+        acquireSessionLocks()
         _state.update {
             it.copy(
                 sessionMode = SessionMode.IDLE,
@@ -617,6 +1166,10 @@ class SyncBeatService : Service() {
                 trimCount = 0L,
                 isPrimed = false,
                 lastErrorCode = 0L,
+                packetsSent = 0L,
+                nackRequests = 0L,
+                nackPacketsResent = 0L,
+                udpSendErrors = 0L,
                 statusSummary = "Starting 120 BPM Test Beat...",
             )
         }
@@ -624,30 +1177,36 @@ class SyncBeatService : Service() {
         serviceScope.launch {
             if (sessionGeneration.get() != gen) return@launch
 
+            val sid = NetworkUtils.nextSessionId()
+            currentHostSessionId.set(sid)
+            attachHostTargetIfPaired(sid)
+
             val openCode = try {
                 NativeAudioEngine.startTestBeat()
             } catch (t: Throwable) {
                 appendAppLog("ERROR starting native Test Beat:\n${Log.getStackTraceString(t)}")
-                stopSession(
+                stopHostAudioSession(
                     reason = "Native error: ${t.javaClass.simpleName}",
-                    stopSelfAfter = true,
+                    stopSelfIfIdle = true,
                     notifyUserService = false,
+                    notifyPeerStopped = true,
                 )
                 return@launch
             }
 
             if (openCode != 0) {
                 appendAppLog("ERROR: Oboe Test Beat openStream failed with code=$openCode")
-                stopSession(
+                stopHostAudioSession(
                     reason = "Oboe open failed ($openCode)",
-                    stopSelfAfter = true,
+                    stopSelfIfIdle = true,
                     notifyUserService = false,
+                    notifyPeerStopped = true,
                 )
                 return@launch
             }
 
             val streamInfo = NativeAudioEngine.getStreamInfo()
-            appendAppLog("Test Beat started (120 BPM, 3 ms Hann 1.5 kHz): $streamInfo")
+            appendAppLog("Test Beat started (120 BPM packetized, session=$sid): $streamInfo")
 
             if (sessionGeneration.get() != gen) {
                 NativeAudioEngine.stop()
@@ -659,14 +1218,280 @@ class SyncBeatService : Service() {
                     sessionMode = SessionMode.TEST_BEAT,
                     isBusyStarting = false,
                     streamInfo = streamInfo,
-                    statusSummary = "Test Beat active (120 BPM · 3 ms 1.5 kHz click)",
+                    activeSessionId = sid,
+                    statusSummary = "Test Beat active (120 BPM · packetized 5 ms UDP)",
+                )
+            }
+
+            if (connectedClient != null) {
+                hostControlServer.sendStreamState(ControlProtocol.STATE_STARTED_TEST_BEAT, sid)
+            }
+
+            updateNotification(
+                title = "SyncBeat · 120 BPM Test Beat",
+                text = "3 ms Hann 1.5 kHz click" + (connectedClient?.let { " -> ${it.clientIp}" } ?: ""),
+            )
+            startTelemetryLoop(gen, SessionMode.TEST_BEAT)
+        }
+    }
+
+    private fun startClientConnect(hostIp: String, hostPort: Int) {
+        if (_state.value.deviceRole != DeviceRole.CLIENT) {
+            appendAppLog("Connect ignored in Host mode")
+            return
+        }
+        val endpoint = NetworkUtils.parseHostEndpoint("$hostIp:$hostPort")
+        if (endpoint == null) {
+            appendAppLog("ERROR: Invalid Host endpoint '$hostIp:$hostPort'")
+            handleClientTeardown(reason = "Invalid Host IP", blocking = false)
+            return
+        }
+
+        nsdHelper.stopDiscovery()
+        acquireSessionLocks()
+        _state.update {
+            it.copy(
+                connectionState = ConnectionState.CONNECTING,
+                peerIp = endpoint.hostIp,
+                hostTcpPort = endpoint.port,
+                peerDevice = null,
+                nsdStatus = "Connecting...",
+                clientStreamState = ControlProtocol.STATE_IDLE,
+                statusSummary = "Connecting to ${endpoint.hostIp}:${endpoint.port}...",
+                packetsReceived = 0L,
+                packetsMissingDetected = 0L,
+                packetsRecoveredNack = 0L,
+                packetsUnrecoveredDropped = 0L,
+                nackRequests = 0L,
+                outOfOrderPackets = 0L,
+                lateOrDuplicatePackets = 0L,
+                jitterHeldPackets = 0L,
+            )
+        }
+
+        serviceScope.launch {
+            val clientUdpPort = try {
+                NativeAudioEngine.prepareClientUdp(ControlProtocol.DEFAULT_CLIENT_UDP_PORT)
+            } catch (t: Throwable) {
+                appendAppLog("ERROR preparing Client UDP: ${t.javaClass.simpleName}: ${t.message}")
+                handleClientTeardown(reason = "UDP bind failed", blocking = false)
+                return@launch
+            }
+            if (clientUdpPort <= 0) {
+                appendAppLog("ERROR: Client UDP socket bind failed")
+                handleClientTeardown(reason = "UDP bind failed", blocking = false)
+                return@launch
+            }
+
+            val udpFd = runCatching { NativeAudioEngine.getClientUdpFd() }.getOrDefault(-1)
+            val udpWifiBound = runCatching {
+                NetworkUtils.bindUdpFdToWifi(this@SyncBeatService, udpFd)
+            }.onFailure {
+                appendAppLog("WARN: UDP bindSocket(WIFI) failed: ${it.javaClass.simpleName}: ${it.message}")
+            }.getOrDefault(false)
+
+            _state.update { it.copy(clientWifiBound = udpWifiBound) }
+            appendAppLog("Client UDP ready on 0.0.0.0:$clientUdpPort (wifiBound=$udpWifiBound)")
+
+            clientControlConnection.connect(
+                hostIp = endpoint.hostIp,
+                hostPort = endpoint.port,
+                clientUdpPort = clientUdpPort,
+                onAssigned = { connId -> activeClientConnId = connId },
+            )
+        }
+    }
+
+    private fun handleClientConnected(info: HostSessionInfo) {
+        if (isTearingDown.get() || _state.value.deviceRole != DeviceRole.CLIENT) return
+        connectedHost = info
+        appendAppLog(
+            "Connected to Host ${info.peerDevice} @ ${info.hostIp}:${info.hostTcpPort} " +
+                "(hostUdp=${info.hostUdpPort}, state=${info.streamState}, sid=${info.sessionId})",
+        )
+        _state.update {
+            it.copy(
+                connectionState = ConnectionState.CONNECTED,
+                peerIp = info.hostIp,
+                peerDevice = info.peerDevice,
+                hostTcpPort = info.hostTcpPort,
+                nsdStatus = "Paused (paired)",
+                clientStreamState = info.streamState,
+                statusSummary = "Connected to ${info.peerDevice} (${info.streamState})",
+            )
+        }
+        updateNotification(
+            title = "SyncBeat Client · Connected",
+            text = "${info.peerDevice} (${info.hostIp}) · ${info.streamState}",
+        )
+
+        if (info.streamState == ControlProtocol.STATE_STARTED_CAPTURE ||
+            info.streamState == ControlProtocol.STATE_STARTED_TEST_BEAT
+        ) {
+            startClientAudioStream(info.hostIp, info.hostUdpPort, info.sessionId, info.streamState)
+        }
+    }
+
+    private fun handleClientStreamState(state: String, sessionId: Int) {
+        val host = connectedHost ?: return
+        appendAppLog("Host stream state: $state (session=$sessionId)")
+        _state.update { it.copy(clientStreamState = state) }
+
+        when (state) {
+            ControlProtocol.STATE_STARTED_CAPTURE,
+            ControlProtocol.STATE_STARTED_TEST_BEAT,
+            -> startClientAudioStream(host.hostIp, host.hostUdpPort, sessionId, state)
+
+            else -> {
+                sessionGeneration.incrementAndGet()
+                telemetryJob?.cancel()
+                telemetryJob = null
+                runCatching { NativeAudioEngine.stopClientPlayback() }
+                _state.update {
+                    it.copy(
+                        sessionMode = SessionMode.IDLE,
+                        isBusyStarting = false,
+                        isPrimed = false,
+                        bufferFillMs = 0.0,
+                        jitterHeldPackets = 0L,
+                        activeSessionId = 0,
+                        streamInfo = "Idle",
+                        statusSummary = "Connected to ${host.peerDevice} (Host stopped)",
+                    )
+                }
+                updateNotification(
+                    title = "SyncBeat Client · Connected",
+                    text = "Waiting for Host stream (${host.hostIp})",
+                )
+            }
+        }
+    }
+
+    private fun startClientAudioStream(hostIp: String, hostUdpPort: Int, sessionId: Int, streamLabel: String) {
+        val gen = sessionGeneration.incrementAndGet()
+        telemetryJob?.cancel()
+        telemetryJob = null
+
+        _state.update {
+            it.copy(
+                sessionMode = SessionMode.CLIENT_PLAYING,
+                isBusyStarting = true,
+                rmsAmplitude = 0.0,
+                rmsDb = -96.0,
+                totalFrames = 0L,
+                nonZeroFrames = 0L,
+                elapsedMs = 0L,
+                bufferFillMs = 0.0,
+                xRunCount = 0L,
+                overflowDroppedFrames = 0L,
+                reprimeCount = 0L,
+                trimCount = 0L,
+                isPrimed = false,
+                lastErrorCode = 0L,
+                activeSessionId = sessionId,
+                packetsReceived = 0L,
+                packetsMissingDetected = 0L,
+                packetsRecoveredNack = 0L,
+                packetsUnrecoveredDropped = 0L,
+                nackRequests = 0L,
+                outOfOrderPackets = 0L,
+                lateOrDuplicatePackets = 0L,
+                jitterHeldPackets = 0L,
+                statusSummary = "Opening Oboe for $streamLabel...",
+            )
+        }
+
+        serviceScope.launch {
+            if (sessionGeneration.get() != gen) return@launch
+            val openCode = try {
+                NativeAudioEngine.startClientPlayback(hostIp, hostUdpPort, sessionId)
+            } catch (t: Throwable) {
+                appendAppLog("ERROR starting Client playback:\n${Log.getStackTraceString(t)}")
+                handleClientTeardown(reason = "Client Oboe error: ${t.javaClass.simpleName}", blocking = false)
+                return@launch
+            }
+
+            if (openCode != 0) {
+                appendAppLog("ERROR: Client Oboe openStream failed with code=$openCode")
+                handleClientTeardown(reason = "Oboe open failed ($openCode)", blocking = false)
+                return@launch
+            }
+
+            val streamInfo = NativeAudioEngine.getStreamInfo()
+            appendAppLog("Client Oboe opened (session=$sessionId, src=$hostIp:$hostUdpPort): $streamInfo")
+            if (sessionGeneration.get() != gen) {
+                NativeAudioEngine.stopClientPlayback()
+                return@launch
+            }
+
+            val label = if (streamLabel == ControlProtocol.STATE_STARTED_TEST_BEAT) {
+                "Playing Test Beat (120 BPM)"
+            } else {
+                "Playing Host Audio (150 ms target)"
+            }
+            _state.update {
+                it.copy(
+                    sessionMode = SessionMode.CLIENT_PLAYING,
+                    isBusyStarting = false,
+                    streamInfo = streamInfo,
+                    statusSummary = label,
                 )
             }
             updateNotification(
-                title = "SyncBeat · 120 BPM Test Beat",
-                text = "3 ms Hann-windowed 1.5 kHz click every 500 ms",
+                title = "SyncBeat Client · Playing",
+                text = "$label · $hostIp",
             )
-            startTelemetryLoop(gen, SessionMode.TEST_BEAT)
+            startTelemetryLoop(gen, SessionMode.CLIENT_PLAYING)
+        }
+    }
+
+    private fun handleClientDisconnected(connectionId: Long, reason: String) {
+        if (connectionId != activeClientConnId && connectedHost == null) return
+        appendAppLog("Disconnected from Host: $reason")
+        handleClientTeardown(reason = reason, blocking = false)
+    }
+
+    private fun handleClientTeardown(reason: String, blocking: Boolean) {
+        if (!stopInProgress.compareAndSet(false, true)) return
+        try {
+            sessionGeneration.incrementAndGet()
+            telemetryJob?.cancel()
+            telemetryJob = null
+            connectedHost = null
+            activeClientConnId = -1L
+
+            clientControlConnection.disconnect(reason = reason, blocking = blocking)
+            closeClientUdpQuietly()
+            releaseSessionLocks()
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+
+            _state.update {
+                it.copy(
+                    sessionMode = SessionMode.IDLE,
+                    isBusyStarting = false,
+                    connectionState = ConnectionState.DISCONNECTED,
+                    peerIp = null,
+                    peerDevice = null,
+                    clientStreamState = ControlProtocol.STATE_IDLE,
+                    clientWifiBound = false,
+                    isPrimed = false,
+                    bufferFillMs = 0.0,
+                    jitterHeldPackets = 0L,
+                    oboeSampleRate = 0L,
+                    oboeFramesPerBurst = 0L,
+                    activeSessionId = 0,
+                    streamInfo = "Idle",
+                    statusSummary = "Disconnected ($reason)",
+                )
+            }
+            refreshNetworkInfo()
+            if (!isTearingDown.get() && uiVisible.get()) {
+                updatePairingActivity()
+            } else if (!isTearingDown.get()) {
+                stopSelf()
+            }
+        } finally {
+            stopInProgress.set(false)
         }
     }
 
@@ -688,17 +1513,28 @@ class SyncBeatService : Service() {
 
                 val rmsAmp = doubles[0]
                 val rmsDb = doubles[1]
-                val totalFrames = longs[0]
-                val nonZeroFrames = longs[1]
-                val elapsedMs = longs[2]
-                val fillFrames = longs[3]
-                val xRuns = longs[4]
-                val sampleRate = longs[5]
-                val burst = longs[6]
-                val drops = longs[7]
-                val reprimes = longs[8]
-                val trims = longs[9]
-                val lastError = longs[10]
+                val totalFrames = longs[NativeAudioEngine.IDX_TOTAL_FRAMES]
+                val nonZeroFrames = longs[NativeAudioEngine.IDX_NON_ZERO_FRAMES]
+                val elapsedMs = longs[NativeAudioEngine.IDX_ELAPSED_MS]
+                val fillFrames = longs[NativeAudioEngine.IDX_BUFFER_FILL_FRAMES]
+                val xRuns = longs[NativeAudioEngine.IDX_XRUN_COUNT]
+                val sampleRate = longs[NativeAudioEngine.IDX_SAMPLE_RATE]
+                val burst = longs[NativeAudioEngine.IDX_FRAMES_PER_BURST]
+                val drops = longs[NativeAudioEngine.IDX_OVERFLOW_DROPPED_FRAMES]
+                val reprimes = longs[NativeAudioEngine.IDX_REPRIME_COUNT]
+                val trims = longs[NativeAudioEngine.IDX_TRIM_COUNT]
+                val lastError = longs[NativeAudioEngine.IDX_LAST_ERROR_CODE]
+                val pktSent = longs[NativeAudioEngine.IDX_PACKETS_SENT]
+                val pktRecv = longs[NativeAudioEngine.IDX_PACKETS_RECEIVED]
+                val pktMissing = longs[NativeAudioEngine.IDX_PACKETS_MISSING_DETECTED]
+                val pktRecovered = longs[NativeAudioEngine.IDX_PACKETS_RECOVERED_NACK]
+                val pktDropped = longs[NativeAudioEngine.IDX_PACKETS_UNRECOVERED_DROPPED]
+                val nackReqs = longs[NativeAudioEngine.IDX_NACK_REQUESTS]
+                val nackResent = longs[NativeAudioEngine.IDX_NACK_PACKETS_RESENT]
+                val oooPkts = longs[NativeAudioEngine.IDX_OUT_OF_ORDER_PACKETS]
+                val lateOrDup = longs[NativeAudioEngine.IDX_LATE_OR_DUPLICATE_PACKETS]
+                val errOrHeld = longs[NativeAudioEngine.IDX_UDP_SEND_ERR_OR_HELD_PKTS]
+                val sid = longs[NativeAudioEngine.IDX_ACTIVE_SESSION_ID].toInt()
 
                 val isPrimed = (flags and NativeAudioEngine.FLAG_PRIMED) != 0
                 val pipeEnded = (flags and NativeAudioEngine.FLAG_PIPE_ENDED) != 0
@@ -731,46 +1567,76 @@ class SyncBeatService : Service() {
                             trimCount = trims,
                             isPrimed = isPrimed,
                             lastErrorCode = lastError,
+                            activeSessionId = sid,
+                            packetsSent = pktSent,
+                            packetsReceived = pktRecv,
+                            packetsMissingDetected = pktMissing,
+                            packetsRecoveredNack = pktRecovered,
+                            packetsUnrecoveredDropped = pktDropped,
+                            nackRequests = nackReqs,
+                            nackPacketsResent = nackResent,
+                            outOfOrderPackets = oooPkts,
+                            lateOrDuplicatePackets = lateOrDup,
+                            udpSendErrors = if (expectedMode == SessionMode.CLIENT_PLAYING) 0L else errOrHeld,
+                            jitterHeldPackets = if (expectedMode == SessionMode.CLIENT_PLAYING) errOrHeld else 0L,
                         )
                     }
                 }
 
                 if (elapsedMs - lastLogElapsedMs >= TELEMETRY_LOG_INTERVAL_MS) {
                     lastLogElapsedMs = elapsedMs
-                    appendAppLog(
-                        String.format(
-                            Locale.US,
-                            "Oboe stats: mode=%s fill=%.1fms primed=%s xruns=%d rate=%d burst=%d " +
-                                "reprime=%d trim=%d drops=%d rms=%.4f (%.1f dB) nonZero=%d/%d",
-                            expectedMode.name,
-                            bufferFillMs,
-                            isPrimed,
-                            xRuns,
-                            sampleRate,
-                            burst,
-                            reprimes,
-                            trims,
-                            drops,
-                            rmsAmp,
-                            rmsDb,
-                            nonZeroFrames,
-                            totalFrames,
-                        ),
-                    )
+                    if (expectedMode == SessionMode.CLIENT_PLAYING) {
+                        appendAppLog(
+                            String.format(
+                                Locale.US,
+                                "Client stats: fill=%.1fms (held=%d) primed=%s xruns=%d rx=%d miss=%d nackRec=%d drop=%d ooo=%d ld=%d rms=%.1fdB",
+                                bufferFillMs,
+                                errOrHeld,
+                                isPrimed,
+                                xRuns,
+                                pktRecv,
+                                pktMissing,
+                                pktRecovered,
+                                pktDropped,
+                                oooPkts,
+                                lateOrDup,
+                                rmsDb,
+                            ),
+                        )
+                    } else {
+                        appendAppLog(
+                            String.format(
+                                Locale.US,
+                                "Host stats: mode=%s fill=%.1fms primed=%s xruns=%d tx=%d nackRx=%d resent=%d txErr=%d reprime=%d trim=%d rms=%.1fdB",
+                                expectedMode.name,
+                                bufferFillMs,
+                                isPrimed,
+                                xRuns,
+                                pktSent,
+                                nackReqs,
+                                nackResent,
+                                errOrHeld,
+                                reprimes,
+                                trims,
+                                rmsDb,
+                            ),
+                        )
+                    }
                 }
 
                 if (expectedMode == SessionMode.CAPTURING && pipeEnded) {
                     appendAppLog("PCM pipe ended (EOF); tearing down session")
-                    stopSession(
+                    stopHostAudioSession(
                         reason = "PCM pipe closed",
-                        stopSelfAfter = true,
+                        stopSelfIfIdle = true,
                         notifyUserService = true,
+                        notifyPeerStopped = true,
                     )
                     break
                 }
 
                 if (disconnected) {
-                    if (expectedMode == SessionMode.CAPTURING &&
+                    if ((expectedMode == SessionMode.CAPTURING || expectedMode == SessionMode.CLIENT_PLAYING) &&
                         lastError == OBOE_ERROR_DISCONNECTED &&
                         reopenAttempts < MAX_OBOE_REOPENS
                     ) {
@@ -804,11 +1670,16 @@ class SyncBeatService : Service() {
                     }
 
                     appendAppLog("WARN: Oboe stream disconnected (code=$lastError); tearing down session")
-                    stopSession(
-                        reason = "Oboe disconnected ($lastError)",
-                        stopSelfAfter = true,
-                        notifyUserService = expectedMode == SessionMode.CAPTURING,
-                    )
+                    if (expectedMode == SessionMode.CLIENT_PLAYING) {
+                        handleClientTeardown(reason = "Oboe disconnected ($lastError)", blocking = false)
+                    } else {
+                        stopHostAudioSession(
+                            reason = "Oboe disconnected ($lastError)",
+                            stopSelfIfIdle = true,
+                            notifyUserService = expectedMode == SessionMode.CAPTURING,
+                            notifyPeerStopped = true,
+                        )
+                    }
                     break
                 }
 
@@ -817,7 +1688,12 @@ class SyncBeatService : Service() {
         }
     }
 
-    private fun stopSession(reason: String, stopSelfAfter: Boolean, notifyUserService: Boolean) {
+    private fun stopHostAudioSession(
+        reason: String,
+        stopSelfIfIdle: Boolean,
+        notifyUserService: Boolean,
+        notifyPeerStopped: Boolean,
+    ) {
         if (!stopInProgress.compareAndSet(false, true)) return
         val stopGen = sessionGeneration.incrementAndGet()
         pendingCapturePackages = null
@@ -826,6 +1702,13 @@ class SyncBeatService : Service() {
         telemetryJob = null
 
         val wasActive = _state.value.sessionMode != SessionMode.IDLE || _state.value.isBusyStarting
+        currentHostSessionId.set(0)
+
+        val peer = connectedClient
+        if (notifyPeerStopped && peer != null) {
+            hostControlServer.sendStreamState(ControlProtocol.STATE_STOPPED, 0)
+        }
+        clearHostUdpTargetQuietly()
         // Close POSIX read fd and stop Oboe first so any blocked UserService writer receives EPIPE immediately.
         stopNativeQuietly()
 
@@ -837,8 +1720,13 @@ class SyncBeatService : Service() {
                 bufferFillMs = 0.0,
                 oboeSampleRate = 0L,
                 oboeFramesPerBurst = 0L,
+                activeSessionId = 0,
                 streamInfo = "Idle",
-                statusSummary = "Stopped ($reason)",
+                statusSummary = if (peer != null) {
+                    "Paired with ${peer.peerDevice} (Stopped: $reason)"
+                } else {
+                    "Stopped ($reason)"
+                },
             )
         }
 
@@ -846,8 +1734,16 @@ class SyncBeatService : Service() {
             appendAppLog("Session stopped: $reason")
         }
 
-        releaseWakeLock()
-        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        val stayForeground = peer != null
+        if (stayForeground) {
+            updateNotification(
+                title = "SyncBeat · Client Connected",
+                text = "Paired with ${peer!!.peerDevice} (${peer.clientIp})",
+            )
+        } else {
+            releaseSessionLocks()
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        }
 
         if (notifyUserService) {
             serviceScope.launch {
@@ -855,14 +1751,14 @@ class SyncBeatService : Service() {
                     notifyUserServiceStopBlocking()
                 } finally {
                     stopInProgress.set(false)
-                    if (stopSelfAfter && sessionGeneration.get() == stopGen) {
+                    if (stopSelfIfIdle && !stayForeground && !uiVisible.get() && sessionGeneration.get() == stopGen) {
                         stopSelf()
                     }
                 }
             }
         } else {
             stopInProgress.set(false)
-            if (stopSelfAfter && sessionGeneration.get() == stopGen) {
+            if (stopSelfIfIdle && !stayForeground && !uiVisible.get() && sessionGeneration.get() == stopGen) {
                 stopSelf()
             }
         }
@@ -874,18 +1770,35 @@ class SyncBeatService : Service() {
         pendingCaptureGeneration = -1L
         telemetryJob?.cancel()
         telemetryJob = null
+        currentHostSessionId.set(0)
+        connectedClient = null
+        connectedHost = null
+        activeClientConnId = -1L
 
+        nsdHelper.stopAdvertising()
+        nsdHelper.stopDiscovery()
+        hostControlServer.stop(blocking = true)
+        clientControlConnection.disconnect(reason = reason, blocking = true)
+
+        clearHostUdpTargetQuietly()
+        stopHostUdpQuietly()
+        closeClientUdpQuietly()
         stopNativeQuietly()
         notifyUserServiceStopBlocking()
-        releaseWakeLock()
+        releaseSessionLocks()
+        setMulticastLockHeld(false)
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
 
         _state.update {
             it.copy(
                 sessionMode = SessionMode.IDLE,
                 isBusyStarting = false,
+                connectionState = ConnectionState.DISCONNECTED,
+                peerIp = null,
+                peerDevice = null,
                 isPrimed = false,
                 bufferFillMs = 0.0,
+                activeSessionId = 0,
                 streamInfo = "Idle",
                 statusSummary = "Stopped ($reason)",
             )
@@ -916,37 +1829,121 @@ class SyncBeatService : Service() {
         try {
             NativeAudioEngine.stop()
         } catch (_: UnsatisfiedLinkError) {
-            // Native library not loaded yet (no session started).
+            // Native library not loaded yet.
         } catch (t: Throwable) {
             Log.w(TAG, "NativeAudioEngine.stop() failed", t)
         }
     }
 
-    private fun acquireWakeLock() {
-        val lock = wakeLock ?: return
-        try {
-            if (!lock.isHeld) {
-                lock.acquire()
-                appendAppLog("Acquired PARTIAL_WAKE_LOCK ($WAKE_LOCK_TAG)")
+    private fun clearHostUdpTargetQuietly() {
+        runCatching { NativeAudioEngine.clearHostUdpTarget() }
+    }
+
+    private fun stopHostUdpQuietly() {
+        runCatching { NativeAudioEngine.stopHostUdp() }
+    }
+
+    private fun closeClientUdpQuietly() {
+        runCatching { NativeAudioEngine.closeClientUdp() }
+    }
+
+    private fun acquireSessionLocks() {
+        wakeLock?.let { lock ->
+            try {
+                if (!lock.isHeld) {
+                    lock.acquire()
+                    appendAppLog("Acquired PARTIAL_WAKE_LOCK ($WAKE_LOCK_TAG)")
+                }
+            } catch (t: Throwable) {
+                appendAppLog("WARN: Failed to acquire WakeLock: ${t.message}")
             }
-            _state.update { it.copy(wakeLockHeld = lock.isHeld) }
-        } catch (t: Throwable) {
-            appendAppLog("WARN: Failed to acquire WakeLock: ${t.message}")
+        }
+        wifiLock?.let { lock ->
+            try {
+                if (!lock.isHeld) {
+                    lock.acquire()
+                    appendAppLog("Acquired WIFI_MODE_FULL_LOW_LATENCY lock ($WIFI_LOCK_TAG)")
+                }
+            } catch (t: Throwable) {
+                appendAppLog("WARN: Failed to acquire Wi-Fi Low-Latency lock: ${t.message}")
+            }
+        }
+        _state.update {
+            it.copy(
+                wakeLockHeld = wakeLock?.isHeld == true,
+                wifiLowLatencyHeld = wifiLock?.isHeld == true,
+            )
         }
     }
 
-    private fun releaseWakeLock() {
-        val lock = wakeLock ?: return
+    private fun releaseSessionLocks() {
+        wakeLock?.let { lock ->
+            try {
+                if (lock.isHeld) {
+                    lock.release()
+                    appendAppLog("Released PARTIAL_WAKE_LOCK")
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed to release WakeLock", t)
+            }
+        }
+        wifiLock?.let { lock ->
+            try {
+                if (lock.isHeld) {
+                    lock.release()
+                    appendAppLog("Released WIFI_MODE_FULL_LOW_LATENCY lock")
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed to release Wi-Fi Low-Latency lock", t)
+            }
+        }
+        _state.update {
+            it.copy(
+                wakeLockHeld = false,
+                wifiLowLatencyHeld = false,
+            )
+        }
+    }
+
+    private fun setMulticastLockHeld(shouldHold: Boolean) {
+        val lock = multicastLock ?: return
         try {
-            if (lock.isHeld) {
-                lock.release()
-                appendAppLog("Released PARTIAL_WAKE_LOCK")
+            if (shouldHold) {
+                if (!lock.isHeld) {
+                    lock.acquire()
+                    appendAppLog("Acquired MulticastLock ($MULTICAST_LOCK_TAG)")
+                }
+            } else {
+                if (lock.isHeld) {
+                    lock.release()
+                    appendAppLog("Released MulticastLock")
+                }
             }
         } catch (t: Throwable) {
-            Log.w(TAG, "Failed to release WakeLock", t)
+            appendAppLog("WARN: MulticastLock($shouldHold) failed: ${t.message}")
         } finally {
-            _state.update { it.copy(wakeLockHeld = false) }
+            _state.update { it.copy(multicastLockHeld = lock.isHeld) }
         }
+    }
+
+    private fun registerWifiCallback() {
+        val cm = connectivityManager ?: return
+        if (networkCallbackRegistered) return
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .build()
+        runCatching {
+            cm.registerNetworkCallback(request, wifiNetworkCallback)
+            networkCallbackRegistered = true
+        }.onFailure {
+            appendAppLog("WARN: registerNetworkCallback failed: ${it.message}")
+        }
+    }
+
+    private fun unregisterWifiCallback() {
+        if (!networkCallbackRegistered) return
+        networkCallbackRegistered = false
+        runCatching { connectivityManager?.unregisterNetworkCallback(wifiNetworkCallback) }
     }
 
     private fun registerShizukuListeners() {
@@ -1023,7 +2020,7 @@ class SyncBeatService : Service() {
         )
 
         val stopIntent = Intent(this, SyncBeatService::class.java).apply {
-            action = ACTION_STOP
+            action = if (_state.value.deviceRole == DeviceRole.CLIENT) ACTION_DISCONNECT else ACTION_STOP
         }
         val stopPendingIntent = PendingIntent.getService(
             this,
@@ -1056,6 +2053,8 @@ class SyncBeatService : Service() {
         private const val NOTIFICATION_CHANNEL_ID = "syncbeat_playback"
         private const val NOTIFICATION_ID = 2001
         private const val WAKE_LOCK_TAG = "SyncBeat::PlaybackWakeLock"
+        private const val WIFI_LOCK_TAG = "SyncBeat::LowLatencyWifiLock"
+        private const val MULTICAST_LOCK_TAG = "SyncBeat::NsdMulticastLock"
         private const val SHIZUKU_PERMISSION_REQUEST_CODE = 1001
         private const val TELEMETRY_POLL_INTERVAL_MS = 50L
         private const val TELEMETRY_LOG_INTERVAL_MS = 2_000L
@@ -1069,7 +2068,11 @@ class SyncBeatService : Service() {
         const val ACTION_START_CAPTURE = "com.syncbeat.app.action.START_CAPTURE"
         const val ACTION_START_TEST_BEAT = "com.syncbeat.app.action.START_TEST_BEAT"
         const val ACTION_STOP = "com.syncbeat.app.action.STOP"
+        const val ACTION_CONNECT_CLIENT = "com.syncbeat.app.action.CONNECT_CLIENT"
+        const val ACTION_DISCONNECT = "com.syncbeat.app.action.DISCONNECT"
         const val EXTRA_PACKAGE_NAMES = "com.syncbeat.app.extra.PACKAGE_NAMES"
+        const val EXTRA_HOST_IP = "com.syncbeat.app.extra.HOST_IP"
+        const val EXTRA_HOST_PORT = "com.syncbeat.app.extra.HOST_PORT"
 
         fun createStartCaptureIntent(context: Context, packages: Array<String>): Intent =
             Intent(context, SyncBeatService::class.java).apply {
@@ -1085,6 +2088,18 @@ class SyncBeatService : Service() {
         fun createStopIntent(context: Context): Intent =
             Intent(context, SyncBeatService::class.java).apply {
                 action = ACTION_STOP
+            }
+
+        fun createConnectClientIntent(context: Context, hostIp: String, port: Int): Intent =
+            Intent(context, SyncBeatService::class.java).apply {
+                action = ACTION_CONNECT_CLIENT
+                putExtra(EXTRA_HOST_IP, hostIp)
+                putExtra(EXTRA_HOST_PORT, port)
+            }
+
+        fun createDisconnectIntent(context: Context): Intent =
+            Intent(context, SyncBeatService::class.java).apply {
+                action = ACTION_DISCONNECT
             }
     }
 }

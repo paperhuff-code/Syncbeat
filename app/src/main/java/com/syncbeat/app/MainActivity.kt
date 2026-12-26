@@ -40,9 +40,19 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        viewModel.onUiVisibilityChanged(true)
+    }
+
     override fun onResume() {
         super.onResume()
         viewModel.refreshEnvironmentState()
+    }
+
+    override fun onStop() {
+        viewModel.onUiVisibilityChanged(false)
+        super.onStop()
     }
 
     private fun promptNotificationPermissionIfNeeded() {
