@@ -69,9 +69,9 @@ enum class ShizukuStatus(val label: String) {
 
 enum class SessionMode(val label: String) {
     IDLE("Idle"),
-    CAPTURING("Capturing (150 ms delay)"),
+    CAPTURING("Capturing (180 ms delay)"),
     TEST_BEAT("Test Beat (120 BPM)"),
-    CLIENT_PLAYING("Client Playback (150 ms)"),
+    CLIENT_PLAYING("Client Playback (180 ms)"),
 }
 
 enum class ConnectionState(val label: String) {
@@ -130,6 +130,17 @@ data class ServiceSessionState(
     val lateOrDuplicatePackets: Long = 0L,
     val udpSendErrors: Long = 0L,
     val jitterHeldPackets: Long = 0L,
+    val clockLocked: Boolean = false,
+    val minRttMs: Double = -1.0,
+    val clockOffsetNs: Long = 0L,
+    val clockSkewPpm: Double = 0.0,
+    val clockSyncSamples: Long = 0L,
+    val syncErrorMs: Double = 0.0,
+    val resampleRatio: Double = 1.0,
+    val coarseSnapCount: Long = 0L,
+    val manualOffsetMs: Float = 0.0f,
+    val dacTimestampValid: Boolean = false,
+    val hostSyncRespSent: Long = 0L,
     val logs: List<String> = emptyList(),
 )
 
@@ -178,9 +189,16 @@ class SyncBeatService : Service() {
     private var activeClientConnId: Long = -1L
 
     @Volatile
+    private var expectedCaptureGen: Long = -1L
+
+    @Volatile
+    private var lastSentPeerStreamState: String = ControlProtocol.STATE_IDLE
+
+    @Volatile
     private var networkCallbackRegistered = false
 
     private var telemetryJob: Job? = null
+    private var clientSyncTelemetryJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var multicastLock: WifiManager.MulticastLock? = null
@@ -261,8 +279,10 @@ class SyncBeatService : Service() {
         override fun onStateChanged(capturing: Boolean, summary: String?) {
             val current = _state.value
             val summaryText = summary ?: if (capturing) "Capturing" else "Stopped"
+            val activeCapGen = expectedCaptureGen
+            val isCurrentCapture = activeCapGen != -1L && sessionGeneration.get() == activeCapGen
             if (capturing) {
-                if (current.sessionMode == SessionMode.CAPTURING || current.isBusyStarting) {
+                if (isCurrentCapture && (current.sessionMode == SessionMode.CAPTURING || current.isBusyStarting)) {
                     _state.update {
                         it.copy(
                             sessionMode = SessionMode.CAPTURING,
@@ -271,11 +291,11 @@ class SyncBeatService : Service() {
                         )
                     }
                     updateNotification(
-                        title = "SyncBeat · 150 ms Delay",
+                        title = "SyncBeat · 180 ms Delay",
                         text = summaryText,
                     )
                 }
-            } else if (current.sessionMode == SessionMode.CAPTURING || current.isBusyStarting) {
+            } else if (isCurrentCapture) {
                 appendAppLog("Capture service reported stopped: $summaryText")
                 stopHostAudioSession(
                     reason = summaryText,
@@ -392,7 +412,14 @@ class SyncBeatService : Service() {
         registerWifiCallback()
 
         createNotificationChannel()
-        _state.update { it.copy(deviceRole = initialRole) }
+        val initialManualOffsetMs = prefs.manualOffsetMs
+        runCatching { NativeAudioEngine.setManualOffsetMs(initialManualOffsetMs) }
+        _state.update {
+            it.copy(
+                deviceRole = initialRole,
+                manualOffsetMs = initialManualOffsetMs,
+            )
+        }
         appendAppLog(
             "SyncBeat v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE}) ready " +
                 "[role=${initialRole.name}] (SDK ${Build.VERSION.SDK_INT}, ${Build.MANUFACTURER} ${Build.MODEL})",
@@ -543,6 +570,13 @@ class SyncBeatService : Service() {
         return true
     }
 
+    fun setManualOffsetMs(offsetMs: Float) {
+        val clamped = offsetMs.coerceIn(SyncBeatPrefs.MIN_MANUAL_OFFSET_MS, SyncBeatPrefs.MAX_MANUAL_OFFSET_MS)
+        prefs.manualOffsetMs = clamped
+        runCatching { NativeAudioEngine.setManualOffsetMs(clamped) }
+        _state.update { it.copy(manualOffsetMs = clamped) }
+    }
+
     fun refreshNetworkInfo() {
         val lanIp = runCatching { NetworkUtils.getLocalLanIpv4(this) }.getOrNull()
         val gatewayIp = runCatching { NetworkUtils.getWifiGatewayIpv4(this) }.getOrNull()
@@ -576,6 +610,7 @@ class SyncBeatService : Service() {
                 appendAppLog("Disconnecting Client ($reason)")
             }
             connectedClient = null
+            lastSentPeerStreamState = ControlProtocol.STATE_IDLE
             hostControlServer.disconnectClient(reason = reason, blocking = false)
             clearHostUdpTargetQuietly()
             stopHostUdpQuietly()
@@ -821,6 +856,7 @@ class SyncBeatService : Service() {
         }
 
         connectedClient = peer
+        lastSentPeerStreamState = streamState
         nsdHelper.stopAdvertising()
 
         // Ensure foreground + locks survive screen lock even before Capture/Test Beat starts.
@@ -850,12 +886,22 @@ class SyncBeatService : Service() {
         return hostUdpPort to (streamState to if (streamState == ControlProtocol.STATE_IDLE) 0 else activeSid)
     }
 
+    private fun sendPeerStreamState(state: String, sessionId: Int) {
+        if (connectedClient == null) return
+        if (state == ControlProtocol.STATE_STOPPED && lastSentPeerStreamState == ControlProtocol.STATE_STOPPED) {
+            return
+        }
+        lastSentPeerStreamState = state
+        hostControlServer.sendStreamState(state, sessionId)
+    }
+
     private fun handleHostClientDisconnected(connectionId: Long, reason: String) {
         val current = connectedClient
         if (current == null || current.connectionId != connectionId) return
 
         appendAppLog("Client disconnected (${current.clientIp}): $reason")
         connectedClient = null
+        lastSentPeerStreamState = ControlProtocol.STATE_IDLE
         clearHostUdpTargetQuietly()
         stopHostUdpQuietly()
 
@@ -916,6 +962,7 @@ class SyncBeatService : Service() {
         }
 
         val gen = sessionGeneration.incrementAndGet()
+        expectedCaptureGen = gen
         pendingCapturePackages = null
         pendingCaptureGeneration = -1L
         telemetryJob?.cancel()
@@ -1103,11 +1150,11 @@ class SyncBeatService : Service() {
                 }
 
                 if (connectedClient != null) {
-                    hostControlServer.sendStreamState(ControlProtocol.STATE_STARTED_CAPTURE, sid)
+                    sendPeerStreamState(ControlProtocol.STATE_STARTED_CAPTURE, sid)
                 }
 
                 updateNotification(
-                    title = "SyncBeat · 150 ms Delay",
+                    title = "SyncBeat · 180 ms Delay",
                     text = "Capturing ${packages.size} app(s) @ 48 kHz stereo" +
                         (connectedClient?.let { " -> ${it.clientIp}" } ?: ""),
                 )
@@ -1137,6 +1184,7 @@ class SyncBeatService : Service() {
         if (_state.value.deviceRole != DeviceRole.HOST) return
 
         val gen = sessionGeneration.incrementAndGet()
+        expectedCaptureGen = -1L
         pendingCapturePackages = null
         pendingCaptureGeneration = -1L
         telemetryJob?.cancel()
@@ -1224,7 +1272,7 @@ class SyncBeatService : Service() {
             }
 
             if (connectedClient != null) {
-                hostControlServer.sendStreamState(ControlProtocol.STATE_STARTED_TEST_BEAT, sid)
+                sendPeerStreamState(ControlProtocol.STATE_STARTED_TEST_BEAT, sid)
             }
 
             updateNotification(
@@ -1309,6 +1357,12 @@ class SyncBeatService : Service() {
             "Connected to Host ${info.peerDevice} @ ${info.hostIp}:${info.hostTcpPort} " +
                 "(hostUdp=${info.hostUdpPort}, state=${info.streamState}, sid=${info.sessionId})",
         )
+        val udpStarted = runCatching {
+            NativeAudioEngine.startClientUdpSession(info.hostIp, info.hostUdpPort)
+        }.getOrDefault(false)
+        if (!udpStarted) {
+            appendAppLog("WARN: Could not start Client UDP/PTP-Lite session")
+        }
         _state.update {
             it.copy(
                 connectionState = ConnectionState.CONNECTED,
@@ -1317,6 +1371,15 @@ class SyncBeatService : Service() {
                 hostTcpPort = info.hostTcpPort,
                 nsdStatus = "Paused (paired)",
                 clientStreamState = info.streamState,
+                clockLocked = false,
+                minRttMs = -1.0,
+                clockOffsetNs = 0L,
+                clockSkewPpm = 0.0,
+                clockSyncSamples = 0L,
+                syncErrorMs = 0.0,
+                resampleRatio = 1.0,
+                coarseSnapCount = 0L,
+                dacTimestampValid = false,
                 statusSummary = "Connected to ${info.peerDevice} (${info.streamState})",
             )
         }
@@ -1324,11 +1387,62 @@ class SyncBeatService : Service() {
             title = "SyncBeat Client · Connected",
             text = "${info.peerDevice} (${info.hostIp}) · ${info.streamState}",
         )
+        startClientIdleSyncTelemetryLoop()
 
         if (info.streamState == ControlProtocol.STATE_STARTED_CAPTURE ||
             info.streamState == ControlProtocol.STATE_STARTED_TEST_BEAT
         ) {
             startClientAudioStream(info.hostIp, info.hostUdpPort, info.sessionId, info.streamState)
+        }
+    }
+
+    private fun startClientIdleSyncTelemetryLoop() {
+        clientSyncTelemetryJob?.cancel()
+        clientSyncTelemetryJob = serviceScope.launch {
+            val doubles = DoubleArray(NativeAudioEngine.TELEMETRY_DOUBLES_SIZE)
+            val longs = LongArray(NativeAudioEngine.TELEMETRY_LONGS_SIZE)
+            var lastLockLogged = false
+            while (isActive && connectedHost != null) {
+                if (_state.value.sessionMode == SessionMode.IDLE) {
+                    val flags = try {
+                        NativeAudioEngine.fillTelemetry(doubles, longs)
+                    } catch (_: Throwable) {
+                        break
+                    }
+                    val locked = (flags and NativeAudioEngine.FLAG_CLOCK_LOCKED) != 0
+                    val minRtt = doubles[NativeAudioEngine.DIDX_MIN_RTT_MS]
+                    val skewPpm = doubles[NativeAudioEngine.DIDX_CLOCK_SKEW_PPM]
+                    val offsetNs = longs[NativeAudioEngine.IDX_CLOCK_OFFSET_NS]
+                    val samples = longs[NativeAudioEngine.IDX_CLOCK_SYNC_SAMPLES]
+                    if (locked && !lastLockLogged) {
+                        lastLockLogged = true
+                        appendAppLog(
+                            String.format(
+                                Locale.US,
+                                "ClockSync locked: minRtt=%.2fms offsetNs=%d skew=%.2fppm samples=%d",
+                                minRtt,
+                                offsetNs,
+                                skewPpm,
+                                samples,
+                            ),
+                        )
+                    }
+                    _state.update {
+                        if (it.sessionMode == SessionMode.IDLE && connectedHost != null) {
+                            it.copy(
+                                clockLocked = locked,
+                                minRttMs = minRtt,
+                                clockOffsetNs = offsetNs,
+                                clockSkewPpm = skewPpm,
+                                clockSyncSamples = samples,
+                            )
+                        } else {
+                            it
+                        }
+                    }
+                }
+                delay(CLIENT_IDLE_SYNC_POLL_MS)
+            }
         }
     }
 
@@ -1355,6 +1469,9 @@ class SyncBeatService : Service() {
                         bufferFillMs = 0.0,
                         jitterHeldPackets = 0L,
                         activeSessionId = 0,
+                        syncErrorMs = 0.0,
+                        resampleRatio = 1.0,
+                        dacTimestampValid = false,
                         streamInfo = "Idle",
                         statusSummary = "Connected to ${host.peerDevice} (Host stopped)",
                     )
@@ -1397,6 +1514,10 @@ class SyncBeatService : Service() {
                 outOfOrderPackets = 0L,
                 lateOrDuplicatePackets = 0L,
                 jitterHeldPackets = 0L,
+                syncErrorMs = 0.0,
+                resampleRatio = 1.0,
+                coarseSnapCount = 0L,
+                dacTimestampValid = false,
                 statusSummary = "Opening Oboe for $streamLabel...",
             )
         }
@@ -1427,7 +1548,7 @@ class SyncBeatService : Service() {
             val label = if (streamLabel == ControlProtocol.STATE_STARTED_TEST_BEAT) {
                 "Playing Test Beat (120 BPM)"
             } else {
-                "Playing Host Audio (150 ms target)"
+                "Playing Host Audio (180 ms target)"
             }
             _state.update {
                 it.copy(
@@ -1457,6 +1578,8 @@ class SyncBeatService : Service() {
             sessionGeneration.incrementAndGet()
             telemetryJob?.cancel()
             telemetryJob = null
+            clientSyncTelemetryJob?.cancel()
+            clientSyncTelemetryJob = null
             connectedHost = null
             activeClientConnId = -1L
 
@@ -1480,6 +1603,15 @@ class SyncBeatService : Service() {
                     oboeSampleRate = 0L,
                     oboeFramesPerBurst = 0L,
                     activeSessionId = 0,
+                    clockLocked = false,
+                    minRttMs = -1.0,
+                    clockOffsetNs = 0L,
+                    clockSkewPpm = 0.0,
+                    clockSyncSamples = 0L,
+                    syncErrorMs = 0.0,
+                    resampleRatio = 1.0,
+                    coarseSnapCount = 0L,
+                    dacTimestampValid = false,
                     streamInfo = "Idle",
                     statusSummary = "Disconnected ($reason)",
                 )
@@ -1511,8 +1643,14 @@ class SyncBeatService : Service() {
                     break
                 }
 
-                val rmsAmp = doubles[0]
-                val rmsDb = doubles[1]
+                val rmsAmp = doubles[NativeAudioEngine.DIDX_RMS_AMP]
+                val rmsDb = doubles[NativeAudioEngine.DIDX_RMS_DB]
+                val minRttMs = doubles[NativeAudioEngine.DIDX_MIN_RTT_MS]
+                val clockSkewPpm = doubles[NativeAudioEngine.DIDX_CLOCK_SKEW_PPM]
+                val syncErrorMs = doubles[NativeAudioEngine.DIDX_SYNC_ERROR_MS]
+                val resampleRatio = doubles[NativeAudioEngine.DIDX_RESAMPLE_RATIO]
+                val manualOffsetMs = doubles[NativeAudioEngine.DIDX_MANUAL_OFFSET_MS].toFloat()
+
                 val totalFrames = longs[NativeAudioEngine.IDX_TOTAL_FRAMES]
                 val nonZeroFrames = longs[NativeAudioEngine.IDX_NON_ZERO_FRAMES]
                 val elapsedMs = longs[NativeAudioEngine.IDX_ELAPSED_MS]
@@ -1535,10 +1673,16 @@ class SyncBeatService : Service() {
                 val lateOrDup = longs[NativeAudioEngine.IDX_LATE_OR_DUPLICATE_PACKETS]
                 val errOrHeld = longs[NativeAudioEngine.IDX_UDP_SEND_ERR_OR_HELD_PKTS]
                 val sid = longs[NativeAudioEngine.IDX_ACTIVE_SESSION_ID].toInt()
+                val clockOffsetNs = longs[NativeAudioEngine.IDX_CLOCK_OFFSET_NS]
+                val clockSamples = longs[NativeAudioEngine.IDX_CLOCK_SYNC_SAMPLES]
+                val coarseSnaps = longs[NativeAudioEngine.IDX_COARSE_SNAP_COUNT]
+                val dacTsValid = longs[NativeAudioEngine.IDX_DAC_TS_VALID] != 0L
+                val hostSyncRespSent = longs[NativeAudioEngine.IDX_HOST_SYNC_RESP_SENT]
 
                 val isPrimed = (flags and NativeAudioEngine.FLAG_PRIMED) != 0
                 val pipeEnded = (flags and NativeAudioEngine.FLAG_PIPE_ENDED) != 0
                 val disconnected = (flags and NativeAudioEngine.FLAG_STREAM_DISCONNECTED) != 0
+                val clockLocked = (flags and NativeAudioEngine.FLAG_CLOCK_LOCKED) != 0
                 val bufferFillMs = fillFrames * 1000.0 / INPUT_SAMPLE_RATE
 
                 if (!disconnected && reopenAttempts > 0 && lastDisconnectElapsedMs >= 0L &&
@@ -1579,6 +1723,17 @@ class SyncBeatService : Service() {
                             lateOrDuplicatePackets = lateOrDup,
                             udpSendErrors = if (expectedMode == SessionMode.CLIENT_PLAYING) 0L else errOrHeld,
                             jitterHeldPackets = if (expectedMode == SessionMode.CLIENT_PLAYING) errOrHeld else 0L,
+                            clockLocked = if (expectedMode == SessionMode.CLIENT_PLAYING) clockLocked else it.clockLocked,
+                            minRttMs = if (expectedMode == SessionMode.CLIENT_PLAYING) minRttMs else it.minRttMs,
+                            clockOffsetNs = if (expectedMode == SessionMode.CLIENT_PLAYING) clockOffsetNs else it.clockOffsetNs,
+                            clockSkewPpm = if (expectedMode == SessionMode.CLIENT_PLAYING) clockSkewPpm else it.clockSkewPpm,
+                            clockSyncSamples = if (expectedMode == SessionMode.CLIENT_PLAYING) clockSamples else it.clockSyncSamples,
+                            syncErrorMs = if (expectedMode == SessionMode.CLIENT_PLAYING) syncErrorMs else 0.0,
+                            resampleRatio = if (expectedMode == SessionMode.CLIENT_PLAYING) resampleRatio else 1.0,
+                            coarseSnapCount = if (expectedMode == SessionMode.CLIENT_PLAYING) coarseSnaps else 0L,
+                            manualOffsetMs = manualOffsetMs,
+                            dacTimestampValid = dacTsValid,
+                            hostSyncRespSent = if (expectedMode == SessionMode.CLIENT_PLAYING) 0L else hostSyncRespSent,
                         )
                     }
                 }
@@ -1589,17 +1744,23 @@ class SyncBeatService : Service() {
                         appendAppLog(
                             String.format(
                                 Locale.US,
-                                "Client stats: fill=%.1fms (held=%d) primed=%s xruns=%d rx=%d miss=%d nackRec=%d drop=%d ooo=%d ld=%d rms=%.1fdB",
+                                "Client stats: fill=%.1fms (held=%d) primed=%s lock=%s rtt=%.2fms err=%.2fms ratio=%.5f skew=%.1fppm snaps=%d off=%.1fms dac=%s xruns=%d rx=%d miss=%d nackRec=%d drop=%d rms=%.1fdB",
                                 bufferFillMs,
                                 errOrHeld,
                                 isPrimed,
+                                clockLocked,
+                                minRttMs,
+                                syncErrorMs,
+                                resampleRatio,
+                                clockSkewPpm,
+                                coarseSnaps,
+                                manualOffsetMs,
+                                dacTsValid,
                                 xRuns,
                                 pktRecv,
                                 pktMissing,
                                 pktRecovered,
                                 pktDropped,
-                                oooPkts,
-                                lateOrDup,
                                 rmsDb,
                             ),
                         )
@@ -1607,10 +1768,12 @@ class SyncBeatService : Service() {
                         appendAppLog(
                             String.format(
                                 Locale.US,
-                                "Host stats: mode=%s fill=%.1fms primed=%s xruns=%d tx=%d nackRx=%d resent=%d txErr=%d reprime=%d trim=%d rms=%.1fdB",
+                                "Host stats: mode=%s fill=%.1fms primed=%s dac=%s syncResp=%d xruns=%d tx=%d nackRx=%d resent=%d txErr=%d reprime=%d trim=%d rms=%.1fdB",
                                 expectedMode.name,
                                 bufferFillMs,
                                 isPrimed,
+                                dacTsValid,
+                                hostSyncRespSent,
                                 xRuns,
                                 pktSent,
                                 nackReqs,
@@ -1696,6 +1859,7 @@ class SyncBeatService : Service() {
     ) {
         if (!stopInProgress.compareAndSet(false, true)) return
         val stopGen = sessionGeneration.incrementAndGet()
+        expectedCaptureGen = -1L
         pendingCapturePackages = null
         pendingCaptureGeneration = -1L
         telemetryJob?.cancel()
@@ -1706,7 +1870,7 @@ class SyncBeatService : Service() {
 
         val peer = connectedClient
         if (notifyPeerStopped && peer != null) {
-            hostControlServer.sendStreamState(ControlProtocol.STATE_STOPPED, 0)
+            sendPeerStreamState(ControlProtocol.STATE_STOPPED, 0)
         }
         clearHostUdpTargetQuietly()
         // Close POSIX read fd and stop Oboe first so any blocked UserService writer receives EPIPE immediately.
@@ -1721,6 +1885,7 @@ class SyncBeatService : Service() {
                 oboeSampleRate = 0L,
                 oboeFramesPerBurst = 0L,
                 activeSessionId = 0,
+                dacTimestampValid = false,
                 streamInfo = "Idle",
                 statusSummary = if (peer != null) {
                     "Paired with ${peer.peerDevice} (Stopped: $reason)"
@@ -1766,10 +1931,14 @@ class SyncBeatService : Service() {
 
     private fun teardownSynchronously(reason: String) {
         sessionGeneration.incrementAndGet()
+        expectedCaptureGen = -1L
+        lastSentPeerStreamState = ControlProtocol.STATE_IDLE
         pendingCapturePackages = null
         pendingCaptureGeneration = -1L
         telemetryJob?.cancel()
         telemetryJob = null
+        clientSyncTelemetryJob?.cancel()
+        clientSyncTelemetryJob = null
         currentHostSessionId.set(0)
         connectedClient = null
         connectedHost = null
@@ -2057,6 +2226,7 @@ class SyncBeatService : Service() {
         private const val MULTICAST_LOCK_TAG = "SyncBeat::NsdMulticastLock"
         private const val SHIZUKU_PERMISSION_REQUEST_CODE = 1001
         private const val TELEMETRY_POLL_INTERVAL_MS = 50L
+        private const val CLIENT_IDLE_SYNC_POLL_MS = 100L
         private const val TELEMETRY_LOG_INTERVAL_MS = 2_000L
         private const val INPUT_SAMPLE_RATE = 48_000.0
         private const val CAPTURE_ROUTE_SETTLE_MS = 100L

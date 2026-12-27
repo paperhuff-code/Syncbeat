@@ -19,20 +19,27 @@ inline int16_t clampToInt16(long v) {
 }
 
 /**
- * Consumer-side delay controller run strictly on the Oboe audio callback thread.
+ * Consumer-side delay controller run strictly on the Host Oboe audio callback thread.
  *
- * - Primes to 150 ms (7,200 frames @ 48 kHz) before emitting audio.
+ * - Primes to 180 ms (8,640 frames @ 48 kHz) before emitting audio.
  * - Outputs clean silence on pause/drain (with a short fade-out on the last
- *   available frames) and automatically re-primes to 150 ms when audio resumes.
- * - If buffer fill exceeds 210 ms (10,080 frames), smoothly crossfades over
- *   5 ms (240 frames) and trims excess frames back to 150 ms.
+ *   available frames) and automatically re-primes to 180 ms when audio resumes.
+ * - If buffer fill exceeds 260 ms (12,480 frames), smoothly crossfades over
+ *   5 ms (240 frames) and trims excess frames back to 180 ms.
  */
 class DelayController {
 public:
-    static constexpr size_t kTargetDelayFrames = 7200; // 150 ms @ 48 kHz
-    static constexpr size_t kMaxBufferFrames = 10080;  // 210 ms @ 48 kHz
-    static constexpr size_t kClientMaxBufferFrames = 12000; // 250 ms @ 48 kHz
-    static constexpr size_t kTrimFadeFrames = 240;     // 5 ms crossfade @ 48 kHz
+    static constexpr size_t kTargetDelayFrames = 8640;  // 180 ms @ 48 kHz
+    static constexpr size_t kMaxBufferFrames = 12480;   // 260 ms @ 48 kHz
+    static constexpr size_t kClientMaxBufferFrames = 14400; // 300 ms @ 48 kHz (unused in Phase 4 Client)
+    static constexpr size_t kTrimFadeFrames = 240;      // 5 ms crossfade @ 48 kHz
+
+    // Exact mapping between a callback output frame offset and the Host ring frame index read for it.
+    struct RenderMap {
+        bool hasMapping = false;
+        uint64_t ringPos = 0;
+        int32_t outFrameOffset = 0;
+    };
 
     void configure(size_t targetDelayFrames, size_t maxBufferFrames) {
         targetDelayFrames_ = std::max<size_t>(kTrimFadeFrames * 2, targetDelayFrames);
@@ -69,7 +76,10 @@ public:
         return trimCount_.load(std::memory_order_relaxed);
     }
 
-    void render(SpscRingBuffer& ring, int16_t* outStereo, int32_t numFrames) {
+    void render(SpscRingBuffer& ring, int16_t* outStereo, int32_t numFrames, RenderMap* outMap = nullptr) {
+        if (outMap != nullptr) {
+            *outMap = RenderMap{};
+        }
         if (numFrames <= 0 || outStereo == nullptr) return;
 
         int32_t frameIdx = 0;
@@ -143,6 +153,12 @@ public:
                     remaining * SpscRingBuffer::kChannelCount * sizeof(int16_t));
                 primed_.store(false, std::memory_order_relaxed);
                 break;
+            }
+
+            if (outMap != nullptr && !outMap->hasMapping) {
+                outMap->hasMapping = true;
+                outMap->ringPos = ring.readPosConsumer();
+                outMap->outFrameOffset = frameIdx;
             }
 
             if (avail < remaining) {

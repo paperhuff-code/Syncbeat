@@ -84,6 +84,7 @@ class NsdHelper(
         synchronized(lock) {
             registrationListener = listener
         }
+        onStatus("Starting NSD...")
         onMulticastLockNeeded(true)
         try {
             manager.registerService(serviceInfo, NsdManager.PROTOCOL_DNS_SD, listener)
@@ -179,6 +180,7 @@ class NsdHelper(
         synchronized(lock) {
             discoveryListener = listener
         }
+        onStatus("Starting NSD...")
         onMulticastLockNeeded(true)
         try {
             manager.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)

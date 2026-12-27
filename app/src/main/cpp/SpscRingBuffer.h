@@ -54,6 +54,16 @@ public:
         return w >= r ? std::min(static_cast<size_t>(w - r), kCapacityFrames) : 0;
     }
 
+    // Producer-only monotonic frame cursor.
+    uint64_t writePosProducer() const {
+        return writePos_.load(std::memory_order_relaxed);
+    }
+
+    // Consumer-only monotonic frame cursor.
+    uint64_t readPosConsumer() const {
+        return readPos_.load(std::memory_order_relaxed);
+    }
+
     size_t write(const int16_t* interleavedStereo, size_t frames) {
         if (frames == 0 || interleavedStereo == nullptr) return 0;
 

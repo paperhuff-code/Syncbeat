@@ -33,6 +33,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -40,6 +41,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Slider
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -71,6 +73,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.syncbeat.app.BuildConfig
 import com.syncbeat.app.data.DeviceRole
+import com.syncbeat.app.data.SyncBeatPrefs
 import com.syncbeat.app.net.DiscoveredHost
 import com.syncbeat.app.service.ConnectionState
 import com.syncbeat.app.service.SessionMode
@@ -78,6 +81,7 @@ import com.syncbeat.app.service.ShizukuStatus
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
+import kotlin.math.abs
 
 private val StatusGreen = Color(0xFF22C55E)
 private val StatusAmber = Color(0xFFF59E0B)
@@ -202,6 +206,12 @@ fun MainScreen(
                 )
 
                 ClientPlaybackCard(state = state)
+
+                SpeakerOffsetCalibrationCard(
+                    manualOffsetMs = state.manualOffsetMs,
+                    onOffsetChange = viewModel::setManualOffsetMs,
+                    onNudge = viewModel::nudgeManualOffsetMs,
+                )
             }
 
             DiagnosticsLogCard(
@@ -232,7 +242,7 @@ private fun HeaderSection() {
             color = MaterialTheme.colorScheme.onBackground,
         )
         Text(
-            text = "Phase 3 · Wi-Fi UDP Streaming & NACK · v${BuildConfig.VERSION_NAME}",
+            text = "Phase 4 · Clock Sync & Micro-Resampling · v${BuildConfig.VERSION_NAME}",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -937,7 +947,7 @@ private fun PlaybackAndCaptureCard(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
-                        text = "Start Capture (150 ms Delay)",
+                        text = "Start Capture (180 ms Delay)",
                         fontWeight = FontWeight.SemiBold,
                     )
                 }
@@ -957,7 +967,7 @@ private fun PlaybackAndCaptureCard(
             ) {
                 val fillColor = when {
                     !isActive -> MaterialTheme.colorScheme.onSurface
-                    state.isPrimed && state.bufferFillMs in 120.0..190.0 -> StatusGreen
+                    state.isPrimed && state.bufferFillMs in 150.0..235.0 -> StatusGreen
                     else -> StatusAmber
                 }
                 val xrunColor = when {
@@ -1002,21 +1012,21 @@ private fun PlaybackAndCaptureCard(
                     color = if (state.nackPacketsResent > 0L) StatusAmber else MaterialTheme.colorScheme.onSurface,
                 )
                 MetricTile(
-                    label = "TX Err",
-                    value = state.udpSendErrors.toString(),
-                    color = if (state.udpSendErrors > 0L) StatusRed else MaterialTheme.colorScheme.onSurface,
+                    label = "Sync Echo",
+                    value = state.hostSyncRespSent.toString(),
+                    color = if (state.hostSyncRespSent > 0L) StatusGreen else MaterialTheme.colorScheme.onSurface,
                 )
             }
 
             Text(
                 text = String.format(
                     Locale.US,
-                    "Primed: %s · Re-primes: %d · Trims: %d · NonZero: %,d / %,d · Elapsed: %.1fs",
+                    "Primed: %s · DAC TS: %s · Re-primes: %d · Trims: %d · TX Err: %d · Elapsed: %.1fs",
                     if (state.isPrimed) "yes" else "no",
+                    if (state.dacTimestampValid) "hw" else "est",
                     state.reprimeCount,
                     state.trimCount,
-                    state.nonZeroFrames,
-                    state.totalFrames,
+                    state.udpSendErrors,
                     state.elapsedMs / 1_000.0,
                 ),
                 style = MaterialTheme.typography.labelSmall,
@@ -1042,6 +1052,26 @@ private fun PlaybackAndCaptureCard(
 @Composable
 private fun ClientPlaybackCard(state: MainUiState) {
     val isPlaying = state.isClientPlaying
+    val clockBadgeText = when {
+        state.clockLocked -> "Clock Locked"
+        state.isConnected -> "Locking..."
+        else -> "Unlocked"
+    }
+    val clockBadgeColor = when {
+        state.clockLocked -> StatusGreen
+        state.isConnected -> StatusAmber
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val absErr = abs(state.syncErrorMs)
+    val errorColor = when {
+        !isPlaying || !state.clockLocked -> MaterialTheme.colorScheme.onSurface
+        absErr < 5.0 -> StatusGreen
+        absErr <= 15.0 -> StatusAmber
+        else -> StatusRed
+    }
+    val ratioPpm = (state.resampleRatio - 1.0) * 1_000_000.0
+    val targetFillMs = (180.0 + state.manualOffsetMs).coerceAtLeast(10.0)
+
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         shape = RoundedCornerShape(16.dp),
@@ -1057,11 +1087,11 @@ private fun ClientPlaybackCard(state: MainUiState) {
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "Client Playback & UDP",
+                    text = "Client Playback & Sync",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
                 )
-                FormatPill()
+                StatusBadge(text = clockBadgeText, color = clockBadgeColor)
             }
 
             Text(
@@ -1078,7 +1108,7 @@ private fun ClientPlaybackCard(state: MainUiState) {
             ) {
                 val fillColor = when {
                     !isPlaying -> MaterialTheme.colorScheme.onSurface
-                    state.isPrimed && state.bufferFillMs in 115.0..235.0 -> StatusGreen
+                    state.isPrimed && state.bufferFillMs in (targetFillMs - 55.0)..(targetFillMs + 55.0) -> StatusGreen
                     else -> StatusAmber
                 }
                 val xrunColor = when {
@@ -1100,6 +1130,63 @@ private fun ClientPlaybackCard(state: MainUiState) {
                     label = "Rate / Burst",
                     value = if (state.oboeSampleRate > 0L) "${state.oboeSampleRate} / ${state.oboeFramesPerBurst}" else "—",
                     color = MaterialTheme.colorScheme.onSurface,
+                )
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                MetricTile(
+                    label = "Min RTT",
+                    value = if (state.minRttMs >= 0.0) String.format(Locale.US, "%.2f ms", state.minRttMs) else "—",
+                    color = when {
+                        state.minRttMs < 0.0 -> MaterialTheme.colorScheme.onSurface
+                        state.minRttMs < 10.0 -> StatusGreen
+                        state.minRttMs < 25.0 -> StatusAmber
+                        else -> StatusRed
+                    },
+                )
+                MetricTile(
+                    label = "Clock Skew",
+                    value = if (state.clockSyncSamples >= 2L) String.format(Locale.US, "%+.1f ppm", state.clockSkewPpm) else "—",
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                MetricTile(
+                    label = "Sync Error",
+                    value = if (isPlaying) String.format(Locale.US, "%+.2f ms", state.syncErrorMs) else "—",
+                    color = errorColor,
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                MetricTile(
+                    label = "Resample Ratio",
+                    value = if (isPlaying) {
+                        String.format(Locale.US, "%.5f (%+.0f)", state.resampleRatio, ratioPpm)
+                    } else {
+                        "—"
+                    },
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                MetricTile(
+                    label = "Coarse Snaps",
+                    value = state.coarseSnapCount.toString(),
+                    color = when {
+                        state.coarseSnapCount > 0L -> StatusAmber
+                        isPlaying -> StatusGreen
+                        else -> MaterialTheme.colorScheme.onSurface
+                    },
+                )
+                MetricTile(
+                    label = "Manual Offset",
+                    value = String.format(Locale.US, "%+.1f ms", state.manualOffsetMs),
+                    color = if (state.manualOffsetMs == 0f) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.primary,
                 )
             }
 
@@ -1132,14 +1219,13 @@ private fun ClientPlaybackCard(state: MainUiState) {
             Text(
                 text = String.format(
                     Locale.US,
-                    "Primed: %s · NACK Sent: %d · OOO: %d · Late/Dup: %d · Held: %d · Re-primes: %d · Trims: %d",
+                    "Primed: %s · DAC TS: %s · Sync Samples: %d · Held: %d · OOO: %d · Re-primes: %d",
                     if (state.isPrimed) "yes" else "no",
-                    state.nackRequests,
-                    state.outOfOrderPackets,
-                    state.lateOrDuplicatePackets,
+                    if (state.dacTimestampValid) "hw" else "est",
+                    state.clockSyncSamples,
                     state.jitterHeldPackets,
+                    state.outOfOrderPackets,
                     state.reprimeCount,
-                    state.trimCount,
                 ),
                 style = MaterialTheme.typography.labelSmall,
                 fontFamily = FontFamily.Monospace,
@@ -1156,6 +1242,109 @@ private fun ClientPlaybackCard(state: MainUiState) {
                     fontSize = 10.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SpeakerOffsetCalibrationCard(
+    manualOffsetMs: Float,
+    onOffsetChange: (Float) -> Unit,
+    onNudge: (Float) -> Unit,
+) {
+    val directionLabel = when {
+        manualOffsetMs > 0f -> "later"
+        manualOffsetMs < 0f -> "earlier"
+        else -> "neutral"
+    }
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Speaker Offset Calibration",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                StatusBadge(
+                    text = String.format(Locale.US, "%+.1f ms (%s)", manualOffsetMs, directionLabel),
+                    color = if (manualOffsetMs == 0f) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary,
+                )
+            }
+
+            Text(
+                text = "Fine-tune hardware DAC/speaker latency live. Positive delays this phone later; negative shifts earlier.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            Slider(
+                value = manualOffsetMs,
+                onValueChange = onOffsetChange,
+                valueRange = SyncBeatPrefs.MIN_MANUAL_OFFSET_MS..SyncBeatPrefs.MAX_MANUAL_OFFSET_MS,
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "-150 ms (earlier)",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    text = "0 ms",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    text = "+150 ms (later)",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = { onNudge(-1f) },
+                    enabled = manualOffsetMs > SyncBeatPrefs.MIN_MANUAL_OFFSET_MS,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(text = "-1 ms", fontFamily = FontFamily.Monospace)
+                }
+                OutlinedButton(
+                    onClick = { onOffsetChange(0f) },
+                    enabled = manualOffsetMs != 0f,
+                    modifier = Modifier.weight(1.2f),
+                ) {
+                    Text(text = "Reset (0 ms)")
+                }
+                OutlinedButton(
+                    onClick = { onNudge(1f) },
+                    enabled = manualOffsetMs < SyncBeatPrefs.MAX_MANUAL_OFFSET_MS,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(text = "+1 ms", fontFamily = FontFamily.Monospace)
+                }
             }
         }
     }
@@ -1374,6 +1563,7 @@ private fun DiagnosticsLogCard(
                                         "WARN" in line -> Color(0xFFFCD34D)
                                         "Host stats:" in line ||
                                             "Client stats:" in line ||
+                                            "ClockSync" in line ||
                                             "Oboe stats:" in line ||
                                             "Pipe writer:" in line -> Color(0xFF86EFAC)
                                         else -> Color(0xFFD1D5DB)

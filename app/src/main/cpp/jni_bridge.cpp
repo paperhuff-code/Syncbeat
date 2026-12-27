@@ -104,6 +104,27 @@ Java_com_syncbeat_app_audio_NativeAudioEngine_nativeGetClientUdpFd(
     return engine().getClientUdpFd();
 }
 
+JNIEXPORT jboolean JNICALL
+Java_com_syncbeat_app_audio_NativeAudioEngine_nativeStartClientUdpSession(
+    JNIEnv* env,
+    jclass /*clazz*/,
+    jstring hostIp,
+    jint hostUdpPort) {
+    if (hostIp == nullptr) return JNI_FALSE;
+    const char* ipChars = env->GetStringUTFChars(hostIp, nullptr);
+    if (ipChars == nullptr) return JNI_FALSE;
+    const bool ok = engine().startClientUdpSession(ipChars, static_cast<int>(hostUdpPort));
+    env->ReleaseStringUTFChars(hostIp, ipChars);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_syncbeat_app_audio_NativeAudioEngine_nativeStopClientUdpSession(
+    JNIEnv* /*env*/,
+    jclass /*clazz*/) {
+    engine().stopClientUdpSession();
+}
+
 JNIEXPORT jint JNICALL
 Java_com_syncbeat_app_audio_NativeAudioEngine_nativeStartClientPlayback(
     JNIEnv* env,
@@ -136,6 +157,14 @@ Java_com_syncbeat_app_audio_NativeAudioEngine_nativeCloseClientUdp(
     engine().closeClientUdp();
 }
 
+JNIEXPORT void JNICALL
+Java_com_syncbeat_app_audio_NativeAudioEngine_nativeSetManualOffsetMs(
+    JNIEnv* /*env*/,
+    jclass /*clazz*/,
+    jfloat offsetMs) {
+    engine().setManualOffsetMs(static_cast<float>(offsetMs));
+}
+
 JNIEXPORT jstring JNICALL
 Java_com_syncbeat_app_audio_NativeAudioEngine_nativeGetStreamInfo(
     JNIEnv* env,
@@ -156,7 +185,10 @@ Java_com_syncbeat_app_audio_NativeAudioEngine_nativeFillTelemetry(
         return 0;
     }
 
-    jdouble doublesBuf[syncbeat::AudioEngine::kTelemetryDoublesSize]{0.0, -96.0};
+    jdouble doublesBuf[syncbeat::AudioEngine::kTelemetryDoublesSize]{};
+    doublesBuf[1] = -96.0;
+    doublesBuf[2] = -1.0;
+    doublesBuf[5] = 1.0;
     jlong longsBuf[syncbeat::AudioEngine::kTelemetryLongsSize]{0};
     const int32_t flags = engine().getTelemetry(
         reinterpret_cast<double*>(doublesBuf),

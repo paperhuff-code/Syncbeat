@@ -14,6 +14,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.syncbeat.app.BuildConfig
+import com.syncbeat.app.audio.NativeAudioEngine
 import com.syncbeat.app.data.DeviceRole
 import com.syncbeat.app.data.SyncBeatPrefs
 import com.syncbeat.app.net.ControlProtocol
@@ -31,6 +32,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.Locale
+import kotlin.math.roundToInt
 
 data class TargetAppState(
     val displayName: String,
@@ -91,6 +93,17 @@ data class MainUiState(
     val lateOrDuplicatePackets: Long = 0L,
     val udpSendErrors: Long = 0L,
     val jitterHeldPackets: Long = 0L,
+    val clockLocked: Boolean = false,
+    val minRttMs: Double = -1.0,
+    val clockOffsetNs: Long = 0L,
+    val clockSkewPpm: Double = 0.0,
+    val clockSyncSamples: Long = 0L,
+    val syncErrorMs: Double = 0.0,
+    val resampleRatio: Double = 1.0,
+    val coarseSnapCount: Long = 0L,
+    val manualOffsetMs: Float = 0.0f,
+    val dacTimestampValid: Boolean = false,
+    val hostSyncRespSent: Long = 0L,
     val logs: List<String> = emptyList(),
 ) {
     val isCapturing: Boolean get() = sessionMode == SessionMode.CAPTURING
@@ -117,6 +130,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         MainUiState(
             deviceRole = prefs.deviceRole,
             manualHostIp = prefs.manualHostIp,
+            manualOffsetMs = prefs.manualOffsetMs,
             targetApps = loadTargetApps(),
             localLanIp = runCatching { NetworkUtils.getLocalLanIpv4(application) }.getOrNull(),
             wifiGatewayIp = runCatching { NetworkUtils.getWifiGatewayIpv4(application) }.getOrNull(),
@@ -183,6 +197,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             lateOrDuplicatePackets = svcState.lateOrDuplicatePackets,
                             udpSendErrors = svcState.udpSendErrors,
                             jitterHeldPackets = svcState.jitterHeldPackets,
+                            clockLocked = svcState.clockLocked,
+                            minRttMs = svcState.minRttMs,
+                            clockOffsetNs = svcState.clockOffsetNs,
+                            clockSkewPpm = svcState.clockSkewPpm,
+                            clockSyncSamples = svcState.clockSyncSamples,
+                            syncErrorMs = svcState.syncErrorMs,
+                            resampleRatio = svcState.resampleRatio,
+                            coarseSnapCount = svcState.coarseSnapCount,
+                            manualOffsetMs = svcState.manualOffsetMs,
+                            dacTimestampValid = svcState.dacTimestampValid,
+                            hostSyncRespSent = svcState.hostSyncRespSent,
                             logs = svcState.logs,
                         )
                     }
@@ -272,6 +297,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setManualHostIp(value: String) {
         prefs.manualHostIp = value
         _uiState.update { it.copy(manualHostIp = value) }
+    }
+
+    fun setManualOffsetMs(rawMs: Float) {
+        val snapped = (rawMs.coerceIn(SyncBeatPrefs.MIN_MANUAL_OFFSET_MS, SyncBeatPrefs.MAX_MANUAL_OFFSET_MS) * 2f)
+            .roundToInt() / 2f
+        val service = boundService
+        if (service != null) {
+            service.setManualOffsetMs(snapped)
+        } else {
+            prefs.manualOffsetMs = snapped
+            runCatching { NativeAudioEngine.setManualOffsetMs(snapped) }
+        }
+        _uiState.update { it.copy(manualOffsetMs = snapped) }
+    }
+
+    fun nudgeManualOffsetMs(deltaMs: Float) {
+        setManualOffsetMs(_uiState.value.manualOffsetMs + deltaMs)
     }
 
     fun connectManualHost(): Boolean {
@@ -366,7 +408,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun buildCopyableReport(): String {
         val s = _uiState.value
         return buildString {
-            appendLine("=== SyncBeat Phase 3 Diagnostics ===")
+            appendLine("=== SyncBeat Phase 4 Diagnostics ===")
             appendLine("App: com.syncbeat.app v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})")
             appendLine("Role: ${s.deviceRole.name}")
             appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE}, SDK ${Build.VERSION.SDK_INT})")
@@ -420,12 +462,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     "UdpHost: sent=${s.packetsSent} nackReqs=${s.nackRequests} " +
                         "nackResent=${s.nackPacketsResent} sendErrors=${s.udpSendErrors}",
                 )
+                appendLine(
+                    "SyncHost: targetDelay=180ms hostTrim=260ms dacTsValid=${s.dacTimestampValid} " +
+                        "syncRespSent=${s.hostSyncRespSent}",
+                )
             } else {
                 appendLine(
                     "UdpClient: recv=${s.packetsReceived} missing=${s.packetsMissingDetected} " +
                         "nackRecovered=${s.packetsRecoveredNack} unrecoveredDrops=${s.packetsUnrecoveredDropped} " +
                         "nackSent=${s.nackRequests} outOfOrder=${s.outOfOrderPackets} " +
                         "lateOrDup=${s.lateOrDuplicatePackets} jitterHeld=${s.jitterHeldPackets}",
+                )
+                val ratioPpm = (s.resampleRatio - 1.0) * 1_000_000.0
+                appendLine(
+                    String.format(
+                        Locale.US,
+                        "SyncClient: locked=%s minRtt=%.2fms offsetNs=%d skew=%.2fppm samples=%d " +
+                            "error=%.2fms ratio=%.6f (%.1fppm) coarseSnaps=%d manualOffset=%.1fms dacTsValid=%s",
+                        s.clockLocked,
+                        s.minRttMs,
+                        s.clockOffsetNs,
+                        s.clockSkewPpm,
+                        s.clockSyncSamples,
+                        s.syncErrorMs,
+                        s.resampleRatio,
+                        ratioPpm,
+                        s.coarseSnapCount,
+                        s.manualOffsetMs,
+                        s.dacTimestampValid,
+                    ),
                 )
             }
             appendLine("--- LOG ---")

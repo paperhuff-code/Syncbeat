@@ -17,8 +17,8 @@ namespace syncbeat {
  *
  * - Steady-state in-order packets emit immediately into SpscRingBuffer (0 ms added delay).
  * - Gaps trigger immediate NACK requests, retry at 25 ms spacing (max 3 attempts),
- *   and expire cleanly after 90 ms to 240 zero frames so the 150 ms downstream
- *   DelayController does not underrun.
+ *   and expire cleanly after 90 ms to 240 zero frames so the 180 ms downstream
+ *   playout controller does not underrun.
  */
 class JitterBuffer {
 public:
@@ -40,16 +40,15 @@ public:
         int64_t heldPackets = 0;
     };
 
+    static constexpr uint64_t kChunkDurationNs = 5000000ULL; // 5 ms
+
     void reset(uint32_t expectedSessionId) {
         expectedSessionId_ = expectedSessionId;
         anchored_ = false;
         nextEmitSeq_ = 0;
+        lastEmittedHostPlayNs_ = 0;
         for (auto& slot : slots_) {
-            slot.state = SlotState::Empty;
-            slot.seq = 0;
-            slot.firstMissingNs = 0;
-            slot.lastNackNs = 0;
-            slot.nackAttempts = 0;
+            clearSlot(slot);
         }
         stats_ = Stats{};
         zeroChunk_.fill(0);
@@ -90,7 +89,8 @@ public:
             anchored_ = true;
             nextEmitSeq_ = hdr.seq;
             stats_.packetsReceived += 1;
-            emit(stereoSamples, static_cast<int32_t>(kAudioFrameCount));
+            lastEmittedHostPlayNs_ = hdr.hostPlayMonoNs;
+            emit(stereoSamples, static_cast<int32_t>(kAudioFrameCount), hdr.hostPlayMonoNs);
             nextEmitSeq_ += 1;
             recomputeHeldPackets();
             return;
@@ -109,7 +109,8 @@ public:
             clearAllSlots();
             nextEmitSeq_ = hdr.seq;
             stats_.packetsReceived += 1;
-            emit(stereoSamples, static_cast<int32_t>(kAudioFrameCount));
+            lastEmittedHostPlayNs_ = hdr.hostPlayMonoNs;
+            emit(stereoSamples, static_cast<int32_t>(kAudioFrameCount), hdr.hostPlayMonoNs);
             nextEmitSeq_ += 1;
             recomputeHeldPackets();
             return;
@@ -155,6 +156,7 @@ public:
 
         slot.state = SlotState::Occupied;
         slot.seq = hdr.seq;
+        slot.hostPlayMonoNs = hdr.hostPlayMonoNs;
         slot.firstMissingNs = 0;
         slot.lastNackNs = 0;
         slot.nackAttempts = 0;
@@ -175,7 +177,11 @@ public:
                 if (nowNs >= head.firstMissingNs && (nowNs - head.firstMissingNs) >= kMaxGapWaitNs) {
                     clearSlot(head);
                     stats_.packetsUnrecoveredDropped += 1;
-                    emit(zeroChunk_.data(), static_cast<int32_t>(kAudioFrameCount));
+                    const uint64_t estPlayNs = lastEmittedHostPlayNs_ > 0
+                        ? (lastEmittedHostPlayNs_ + kChunkDurationNs)
+                        : 0ULL;
+                    lastEmittedHostPlayNs_ = estPlayNs;
+                    emit(zeroChunk_.data(), static_cast<int32_t>(kAudioFrameCount), estPlayNs);
                     nextEmitSeq_ += 1;
                     drainReady(emit);
                     continue;
@@ -214,6 +220,7 @@ private:
     struct Slot {
         SlotState state = SlotState::Empty;
         uint32_t seq = 0;
+        uint64_t hostPlayMonoNs = 0;
         uint64_t firstMissingNs = 0;
         uint64_t lastNackNs = 0;
         uint8_t nackAttempts = 0;
@@ -223,6 +230,7 @@ private:
     static void clearSlot(Slot& slot) {
         slot.state = SlotState::Empty;
         slot.seq = 0;
+        slot.hostPlayMonoNs = 0;
         slot.firstMissingNs = 0;
         slot.lastNackNs = 0;
         slot.nackAttempts = 0;
@@ -271,7 +279,8 @@ private:
         while (true) {
             Slot& head = slots_[nextEmitSeq_ % kWindowPackets];
             if (head.state == SlotState::Occupied && head.seq == nextEmitSeq_) {
-                emit(head.samples.data(), static_cast<int32_t>(kAudioFrameCount));
+                lastEmittedHostPlayNs_ = head.hostPlayMonoNs;
+                emit(head.samples.data(), static_cast<int32_t>(kAudioFrameCount), head.hostPlayMonoNs);
                 clearSlot(head);
                 nextEmitSeq_ += 1;
             } else {
@@ -285,10 +294,15 @@ private:
         while (seqDiff(nextEmitSeq_, targetBase) < 0) {
             Slot& head = slots_[nextEmitSeq_ % kWindowPackets];
             if (head.state == SlotState::Occupied && head.seq == nextEmitSeq_) {
-                emit(head.samples.data(), static_cast<int32_t>(kAudioFrameCount));
+                lastEmittedHostPlayNs_ = head.hostPlayMonoNs;
+                emit(head.samples.data(), static_cast<int32_t>(kAudioFrameCount), head.hostPlayMonoNs);
             } else {
                 stats_.packetsUnrecoveredDropped += 1;
-                emit(zeroChunk_.data(), static_cast<int32_t>(kAudioFrameCount));
+                const uint64_t estPlayNs = lastEmittedHostPlayNs_ > 0
+                    ? (lastEmittedHostPlayNs_ + kChunkDurationNs)
+                    : 0ULL;
+                lastEmittedHostPlayNs_ = estPlayNs;
+                emit(zeroChunk_.data(), static_cast<int32_t>(kAudioFrameCount), estPlayNs);
             }
             clearSlot(head);
             nextEmitSeq_ += 1;
@@ -309,6 +323,7 @@ private:
     uint32_t expectedSessionId_ = 0;
     bool anchored_ = false;
     uint32_t nextEmitSeq_ = 0;
+    uint64_t lastEmittedHostPlayNs_ = 0;
     std::array<Slot, kWindowPackets> slots_{};
     std::array<int16_t, static_cast<size_t>(kAudioFrameCount) * kAudioChannels> zeroChunk_{};
     Stats stats_{};

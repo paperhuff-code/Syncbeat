@@ -29,9 +29,20 @@ class SyncBeatPrefs(context: Context) {
             prefs.edit().putString(KEY_MANUAL_HOST_IP, value.trim()).apply()
         }
 
+    var manualOffsetMs: Float
+        get() = prefs.getFloat(KEY_MANUAL_OFFSET_MS, 0.0f).coerceIn(MIN_MANUAL_OFFSET_MS, MAX_MANUAL_OFFSET_MS)
+        set(value) {
+            prefs.edit()
+                .putFloat(KEY_MANUAL_OFFSET_MS, value.coerceIn(MIN_MANUAL_OFFSET_MS, MAX_MANUAL_OFFSET_MS))
+                .apply()
+        }
+
     companion object {
+        const val MIN_MANUAL_OFFSET_MS = -150.0f
+        const val MAX_MANUAL_OFFSET_MS = 150.0f
         private const val PREFS_NAME = "syncbeat_prefs"
         private const val KEY_DEVICE_ROLE = "device_role"
         private const val KEY_MANUAL_HOST_IP = "manual_host_ip"
+        private const val KEY_MANUAL_OFFSET_MS = "manual_offset_ms"
     }
 }

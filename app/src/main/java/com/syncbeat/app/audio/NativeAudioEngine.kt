@@ -12,9 +12,18 @@ object NativeAudioEngine {
     const val FLAG_PRIMED = 1 shl 0
     const val FLAG_PIPE_ENDED = 1 shl 1
     const val FLAG_STREAM_DISCONNECTED = 1 shl 2
+    const val FLAG_CLOCK_LOCKED = 1 shl 3
 
-    const val TELEMETRY_DOUBLES_SIZE = 2
-    const val TELEMETRY_LONGS_SIZE = 22
+    const val TELEMETRY_DOUBLES_SIZE = 7
+    const val TELEMETRY_LONGS_SIZE = 27
+
+    const val DIDX_RMS_AMP = 0
+    const val DIDX_RMS_DB = 1
+    const val DIDX_MIN_RTT_MS = 2
+    const val DIDX_CLOCK_SKEW_PPM = 3
+    const val DIDX_SYNC_ERROR_MS = 4
+    const val DIDX_RESAMPLE_RATIO = 5
+    const val DIDX_MANUAL_OFFSET_MS = 6
 
     const val IDX_TOTAL_FRAMES = 0
     const val IDX_NON_ZERO_FRAMES = 1
@@ -38,6 +47,11 @@ object NativeAudioEngine {
     const val IDX_LATE_OR_DUPLICATE_PACKETS = 19
     const val IDX_UDP_SEND_ERR_OR_HELD_PKTS = 20
     const val IDX_ACTIVE_SESSION_ID = 21
+    const val IDX_CLOCK_OFFSET_NS = 22
+    const val IDX_CLOCK_SYNC_SAMPLES = 23
+    const val IDX_COARSE_SNAP_COUNT = 24
+    const val IDX_DAC_TS_VALID = 25
+    const val IDX_HOST_SYNC_RESP_SENT = 26
 
     fun startCapturePlayback(pipeReadFd: Int): Int = nativeStartCapturePlayback(pipeReadFd)
 
@@ -62,12 +76,19 @@ object NativeAudioEngine {
 
     fun getClientUdpFd(): Int = nativeGetClientUdpFd()
 
+    fun startClientUdpSession(hostIp: String, hostUdpPort: Int): Boolean =
+        nativeStartClientUdpSession(hostIp, hostUdpPort)
+
+    fun stopClientUdpSession() = nativeStopClientUdpSession()
+
     fun startClientPlayback(hostIp: String, hostUdpPort: Int, sessionId: Int): Int =
         nativeStartClientPlayback(hostIp, hostUdpPort, sessionId)
 
     fun stopClientPlayback() = nativeStopClientPlayback()
 
     fun closeClientUdp() = nativeCloseClientUdp()
+
+    fun setManualOffsetMs(offsetMs: Float) = nativeSetManualOffsetMs(offsetMs)
 
     fun getStreamInfo(): String = nativeGetStreamInfo()
 
@@ -111,6 +132,12 @@ object NativeAudioEngine {
     private external fun nativeGetClientUdpFd(): Int
 
     @JvmStatic
+    private external fun nativeStartClientUdpSession(hostIp: String, hostUdpPort: Int): Boolean
+
+    @JvmStatic
+    private external fun nativeStopClientUdpSession()
+
+    @JvmStatic
     private external fun nativeStartClientPlayback(hostIp: String, hostUdpPort: Int, sessionId: Int): Int
 
     @JvmStatic
@@ -118,6 +145,9 @@ object NativeAudioEngine {
 
     @JvmStatic
     private external fun nativeCloseClientUdp()
+
+    @JvmStatic
+    private external fun nativeSetManualOffsetMs(offsetMs: Float)
 
     @JvmStatic
     private external fun nativeGetStreamInfo(): String

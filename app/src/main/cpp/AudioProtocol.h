@@ -13,6 +13,8 @@ constexpr uint8_t kProtocolVersion = 1;
 
 constexpr uint8_t kPacketTypeAudio = 1;
 constexpr uint8_t kPacketTypeNack = 2;
+constexpr uint8_t kPacketTypeSyncReq = 3;
+constexpr uint8_t kPacketTypeSyncResp = 4;
 
 constexpr uint16_t kPktFlagRetransmit = 1u << 0;
 
@@ -23,9 +25,13 @@ constexpr size_t kPacketHeaderBytes = 24;
 constexpr size_t kAudioPacketBytes = kPacketHeaderBytes + kAudioPayloadBytes; // 984 B (< 1500 MTU)
 constexpr size_t kMaxNackSeqs = 32;
 constexpr size_t kMaxNackPacketBytes = kPacketHeaderBytes + kMaxNackSeqs * sizeof(uint32_t); // 152 B
+constexpr size_t kSyncReqPacketBytes = kPacketHeaderBytes + sizeof(uint64_t); // 32 B
+constexpr size_t kSyncRespPacketBytes = kPacketHeaderBytes + 3 * sizeof(uint64_t); // 48 B
 
 static_assert(kAudioPayloadBytes == 960, "Audio payload must be 960 bytes");
 static_assert(kAudioPacketBytes == 984, "Audio packet must be 984 bytes");
+static_assert(kSyncReqPacketBytes == 32, "SYNC_REQ packet must be 32 bytes");
+static_assert(kSyncRespPacketBytes == 48, "SYNC_RESP packet must be 48 bytes");
 static_assert(kAudioPacketBytes + 28 < 1500, "UDP packet including IPv4/UDP headers must fit within 1500 MTU");
 
 struct PacketHeader {
@@ -33,7 +39,7 @@ struct PacketHeader {
     uint8_t packetType = 0;
     uint32_t seq = 0;
     uint32_t sessionId = 0;
-    uint64_t hostCaptureMonoNs = 0;
+    uint64_t hostPlayMonoNs = 0;
     uint16_t frameCount = 0;
     uint16_t flags = 0;
 };
@@ -87,7 +93,7 @@ inline void encodeHeader(uint8_t* dst, const PacketHeader& hdr) {
     dst[3] = hdr.packetType;
     writeU32LE(dst + 4, hdr.seq);
     writeU32LE(dst + 8, hdr.sessionId);
-    writeU64LE(dst + 12, hdr.hostCaptureMonoNs);
+    writeU64LE(dst + 12, hdr.hostPlayMonoNs);
     writeU16LE(dst + 20, hdr.frameCount);
     writeU16LE(dst + 22, hdr.flags);
 }
@@ -101,7 +107,7 @@ inline bool decodeHeader(const uint8_t* src, size_t len, PacketHeader& out) {
     out.packetType = src[3];
     out.seq = readU32LE(src + 4);
     out.sessionId = readU32LE(src + 8);
-    out.hostCaptureMonoNs = readU64LE(src + 12);
+    out.hostPlayMonoNs = readU64LE(src + 12);
     out.frameCount = readU16LE(src + 20);
     out.flags = readU16LE(src + 22);
     return true;
@@ -112,7 +118,7 @@ inline size_t encodeAudioPacket(
     size_t outCap,
     uint32_t seq,
     uint32_t sessionId,
-    uint64_t hostCaptureMonoNs,
+    uint64_t hostPlayMonoNs,
     const int16_t* stereoSamples,
     uint16_t frameCount = kAudioFrameCount,
     uint16_t flags = 0) {
@@ -126,7 +132,7 @@ inline size_t encodeAudioPacket(
     hdr.packetType = kPacketTypeAudio;
     hdr.seq = seq;
     hdr.sessionId = sessionId;
-    hdr.hostCaptureMonoNs = hostCaptureMonoNs;
+    hdr.hostPlayMonoNs = hostPlayMonoNs;
     hdr.frameCount = frameCount;
     hdr.flags = flags;
     encodeHeader(outBuf, hdr);
@@ -164,7 +170,7 @@ inline size_t encodeNackPacket(
     hdr.packetType = kPacketTypeNack;
     hdr.seq = missingSeqs[0];
     hdr.sessionId = sessionId;
-    hdr.hostCaptureMonoNs = 0;
+    hdr.hostPlayMonoNs = 0;
     hdr.frameCount = static_cast<uint16_t>(clamped);
     hdr.flags = 0;
     encodeHeader(outBuf, hdr);
@@ -195,6 +201,80 @@ inline size_t decodeNackPacket(
         outSeqs[i] = readU32LE(data + kPacketHeaderBytes + i * sizeof(uint32_t));
     }
     return toCopy;
+}
+
+inline size_t encodeSyncReqPacket(
+    uint8_t* outBuf,
+    size_t outCap,
+    uint32_t syncSeq,
+    uint32_t sessionId,
+    uint64_t t1ClientSendNs) {
+    if (outBuf == nullptr || outCap < kSyncReqPacketBytes) return 0;
+
+    PacketHeader hdr;
+    hdr.version = kProtocolVersion;
+    hdr.packetType = kPacketTypeSyncReq;
+    hdr.seq = syncSeq;
+    hdr.sessionId = sessionId;
+    hdr.hostPlayMonoNs = 0;
+    hdr.frameCount = 0;
+    hdr.flags = 0;
+    encodeHeader(outBuf, hdr);
+    writeU64LE(outBuf + kPacketHeaderBytes, t1ClientSendNs);
+    return kSyncReqPacketBytes;
+}
+
+inline bool decodeSyncReqPacket(
+    const uint8_t* data,
+    size_t len,
+    PacketHeader& outHeader,
+    uint64_t& outT1ClientSendNs) {
+    if (len != kSyncReqPacketBytes) return false;
+    if (!decodeHeader(data, len, outHeader)) return false;
+    if (outHeader.packetType != kPacketTypeSyncReq) return false;
+    outT1ClientSendNs = readU64LE(data + kPacketHeaderBytes);
+    return true;
+}
+
+inline size_t encodeSyncRespPacket(
+    uint8_t* outBuf,
+    size_t outCap,
+    uint32_t syncSeq,
+    uint32_t sessionId,
+    uint64_t t1ClientSendNs,
+    uint64_t t2HostRecvNs,
+    uint64_t t3HostSendNs) {
+    if (outBuf == nullptr || outCap < kSyncRespPacketBytes) return 0;
+
+    PacketHeader hdr;
+    hdr.version = kProtocolVersion;
+    hdr.packetType = kPacketTypeSyncResp;
+    hdr.seq = syncSeq;
+    hdr.sessionId = sessionId;
+    hdr.hostPlayMonoNs = 0;
+    hdr.frameCount = 0;
+    hdr.flags = 0;
+    encodeHeader(outBuf, hdr);
+    writeU64LE(outBuf + kPacketHeaderBytes, t1ClientSendNs);
+    writeU64LE(outBuf + kPacketHeaderBytes + 8, t2HostRecvNs);
+    writeU64LE(outBuf + kPacketHeaderBytes + 16, t3HostSendNs);
+    return kSyncRespPacketBytes;
+}
+
+inline bool decodeSyncRespPacket(
+    const uint8_t* data,
+    size_t len,
+    PacketHeader& outHeader,
+    uint64_t& outT1ClientSendNs,
+    uint64_t& outT2HostRecvNs,
+    uint64_t& outT3HostSendNs) {
+    if (len != kSyncRespPacketBytes) return false;
+    if (!decodeHeader(data, len, outHeader)) return false;
+    if (outHeader.packetType != kPacketTypeSyncResp) return false;
+    outT1ClientSendNs = readU64LE(data + kPacketHeaderBytes);
+    outT2HostRecvNs = readU64LE(data + kPacketHeaderBytes + 8);
+    outT3HostSendNs = readU64LE(data + kPacketHeaderBytes + 16);
+    return true;
 }
 
 inline void setPacketFlags(uint8_t* packetBuf, size_t len, uint16_t addFlags) {
