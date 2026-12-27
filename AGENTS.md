@@ -58,7 +58,34 @@ Reference implementation: `v0.3.0` (`versionCode = 6`, commit `9ca7493`), verifi
 - **Baselines & polish notes for Phase 4:**
   - In `session=459093129`, Client saw transient dips to `100 ms` and **`47 ms`** on a **2.4 GHz router one floor below** (recovered with `xruns=0`, `reprime=0`). Target **`~180 ms`** shared playout latency in Phase 4 for reliable 2.4 GHz headroom.
   - Expected Phase 3 echo/offset shifts came from independent Host (`150/210 ms`) vs Client (`150/250 ms`) fills and Host-only `trim=1/2` (~60 ms skip); Phase 4's PTP-lite clock sync, `hostCaptureMonoNs` playout target, `AAudioStream_getTimestamp` PI loop, continuous ASRC micro-resampling, and `-150..+150 ms` offset slider resolve these.
-  - Minor polish: set `nsdStatus` to `"Starting NSD..."` immediately when acquiring `MulticastLock` on resume, and deduplicate double `STOPPED` emission when switching directly from Capture -> Test Beat.
+  - Minor polish: set `nsdStatus` to `"Starting NSD..."` immediately when acquiring `MulticastLock` on resume, and deduplicate double `STOPPED` emission when switching directly from Capture -> Test Beat. *(Completed in `v0.4.0`.)*
+
+## Verified Phase 4 Clock Sync, Micro-Resampling & Offset Calibration Setup (Do Not Break)
+Reference implementation: `v0.4.0` (`versionCode = 7`, commit `5e4565d`), verified on **Host** `SM-S928B` (Android 15 / SDK 35, `AP3A.240905.015.A2.S928BXXS4BYEB`) + **Client** `SM-S908W` (Android 16 / SDK 36, `BP2A.250605.031.A3.S908WVLSAGZK7`):
+- **Shared 180 ms playout target & Host DAC anchor:**
+  - `DelayController::kTargetDelayFrames = 8640` (`180 ms`), Host trim threshold `kMaxBufferFrames = 12480` (`260 ms`). Test Beat holds `175–182 ms` steady with `trim=0`.
+  - Both Host and Client call `stream->getTimestamp(CLOCK_MONOTONIC, &hwPos, &hwTimeNs)` strictly inside `onAudioReady` (~`100 ms` cadence via `DacTimestampTracker`, verified `dac=true` on every active stats line on both phones).
+  - Host `DelayController::RenderMap` + lock-free `DacAnchorSeqLock` feed `emitHostChunk()` to compute smoothed `hostPlayMonoNs` (at existing header offset `12..19`, keeping `AUDIO` at **`984 B`**). `resetHostClockAnchors()` resets tracker, anchor, and smoother on Capture/Test Beat start, stop, and `reopenOutputStream()` (epoch-bumped cleanly).
+- **Native C++ PTP-Lite clock sync (`AudioProtocol.h`, `ClockSync.h`):**
+  - Reuses existing UDP sockets (Host `:48212`, Client `:48211`, zero extra ports): `SYNC_REQ = 3` (`32 B`), `SYNC_RESP = 4` (`48 B`). Cadence: `50 ms × 10` burst on connect, then `250 ms` steady.
+  - Host `nackListenerLoop` stamps `t2`/`t3` and echoes `SYNC_RESP` immediately with zero Kotlin hop; peer gating uses `hasPeerClient_` / `peerClientIp_` (preserved across `clearHostUdpTarget()`, cleared only on `stopHostUdp()`) so clock sync locks while Host audio is idle.
+  - Client `ClockSyncEstimator` uses a 40-sample window, lowest 15% (6 samples) by RTT with outlier cap `max(4 * minRtt, minRtt + 10 ms)`, exact `__int128` offset arithmetic (`hostMonoNs ≈ clientMonoNs + offset`), lock at 6 samples, and linear-regression `clockSkewPpm`.
+- **Client time-aligned playout, PI + Hermite ASRC & thread safety (`TimestampedAudioQueue.h`, `ClientPlayoutController.h`):**
+  - Connection-scoped `clientUdpLoop` runs from TCP connect to disconnect, synchronized with `start/stopClientPlayback` via `clientUdpStateMutex_` (never locked inside `onAudioReady`). Oboe is always stopped before resetting `clientPlayoutQueue_` (`256` chunks / `1.28 s`) and `clientPlayout_`, and opened after.
+  - `JitterBuffer` preserves `hostPlayMonoNs` per slot and extrapolates `+5 ms` on gap expiry.
+  - `T_target_client = hostPlayMonoNs - clockOffsetNs + manualOffsetNs`; `errorNs = T_actual_dac - T_target_client`. Positive `errorNs` (late) drives `ratio > 1.0`.
+  - Heavily damped PI (`Kp=0.20`, `Ki=0.004`, ±3 ms integrator gate, ±500 ppm anti-windup, clamped `[0.9985, 1.0015]`) driving a 4-point cubic Hermite interpolator; `|error| > 25 ms` (3-callback persistence) runs click-free `10 ms` (`480`-frame) crossfade coarse align (`HoldSilence` holds the **full** `silenceFrames` on early snaps so `FadeIn` resumes at `0 ms` error). `coarseSnaps` counts post-lock re-alignments only.
+- **Persistent manual offset & telemetry:**
+  - `SyncBeatPrefs.manualOffsetMs` (`Float`, default `0.0f`, `-150.0f..+150.0f`) drives atomic `manualOffsetNs_` live with zero glitch via a `0.5 ms`-snapped continuous slider plus `-1 ms` / `Reset (0 ms)` / `+1 ms` buttons.
+  - Telemetry expanded additively to `7` doubles / `27` longs + `kFlagClockLocked` (`FLAG_CLOCK_LOCKED`), with `SyncHost:` / `SyncClient:` Copy Log lines and idle Client sync polling (`100 ms`).
+- **Verified metrics (`SM-S928B` + `SM-S908W`, home Wi-Fi):**
+  - Idle PTP-Lite lock in **`319 ms`** (`samples=6`, `minRtt=9.47 ms`), settling to **`3.5–4.1 ms` Min RTT** (`3.48–4.05 ms`).
+  - Live Spotify/YTM Capture sync error held **`-0.09 to +0.46 ms`** (`ratio=1.00000–1.00010`), Test Beat glided `-19.62 ms -> -0.00 ms` with zero overshoot (`snaps=0`), **`+6.0 ms`** saved hardware offset persisted across Client swipe-away + relaunch, **`dac=true`** on both phones, **100% NACK recovery** (`miss=18 -> nackRecovered=18 -> unrecoveredDrops=0`), **`xruns=0`**, **`reprime=0`**, **`txErr=0`**, **`overflowDrops=0`**, zero duplicate `STOPPED` on Capture -> Test Beat transitions, and clean swipe-away teardown restoring stock Host playback.
+- **Minor polish notes for Phase 5:**
+  - Tighten `ClientPlayoutController::WaitingForStart` from `±25 ms` to `±2 ms` so sessions starting `~18–20 ms` early (e.g. Test Beat fallback anchor) start green immediately instead of gliding for `~13 s` at `0.9985`.
+  - Flush stale bytes from `pipeReadFd` right before starting `pipeReaderLoop` on Host Capture start to eliminate startup-only `trim=1/2` (from `100 ms` settle + `~270–290 ms` `openStream()`/`requestStart()`) and corresponding Client startup `snaps=1/4/6`.
+  - Require a longer span (`>= 5 s`) and gentler EMA damping on `clockSkewPpm` readout to keep it calm under `±0.5 ms` Wi-Fi RTT jitter (audio tracking is already unaffected).
+  - Deduplicate repeated `"Shizuku status: Ready (uid=2000)"` logs on Activity resume.
 
 ## Mobile-First Testing Rule
 - Every milestone MUST include an in-app **Diagnostics / Copy Log** screen capturing Shizuku status, `AudioPolicy` reflection errors, captured RMS/non-zero PCM levels, and sync telemetry so logs can be copied from the phone directly into chat without needing a PC.
