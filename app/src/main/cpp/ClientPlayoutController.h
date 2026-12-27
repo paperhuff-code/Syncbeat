@@ -28,6 +28,7 @@ public:
     static constexpr double kSampleRate = 48000.0;
     static constexpr double kNsPerFrame = 1000000000.0 / kSampleRate;
     static constexpr int64_t kCoarseThresholdNs = 25000000LL; // 25 ms
+    static constexpr int64_t kStartAlignToleranceNs = 2000000LL; // 2 ms
     static constexpr int32_t kCoarsePersistCallbacks = 3;
     static constexpr size_t kCrossfadeFrames = 480; // 10 ms @ 48 kHz
     static constexpr size_t kMinStartFrames = 240;  // 5 ms (1 chunk)
@@ -143,7 +144,7 @@ public:
                 const int64_t errorNs = frameDacNs - targetNs;
                 syncErrorMs_.store(static_cast<double>(errorNs) / 1e6, std::memory_order_relaxed);
 
-                if (errorNs < -kCoarseThresholdNs) {
+                if (errorNs < -kStartAlignToleranceNs) {
                     // Early: hold silence until T_actual_dac approaches T_target_client.
                     const int64_t waitFrames = std::max<int64_t>(
                         1,
@@ -154,7 +155,7 @@ public:
                     continue;
                 }
 
-                if (errorNs > kCoarseThresholdNs) {
+                if (errorNs > kStartAlignToleranceNs) {
                     // Late on start/restart: discard frames ahead of deadline before fading in.
                     const size_t skip = static_cast<size_t>(
                         std::llround(static_cast<double>(errorNs) / kNsPerFrame));
@@ -165,6 +166,8 @@ public:
                         break;
                     }
                     queue.discard(skip);
+                    const int64_t alignedErrNs = frameDacNs - targetClientNs(queue, clockOffsetNs, manualOffsetNs, 0.0);
+                    syncErrorMs_.store(static_cast<double>(alignedErrNs) / 1e6, std::memory_order_relaxed);
                 }
 
                 // Ready to start playback cleanly with a 10 ms fade-in from silence.

@@ -793,10 +793,57 @@ void AudioEngine::emitHostChunk(const int16_t* stereoSamples, int32_t frames) {
 }
 
 void AudioEngine::pipeReaderLoop(int pipeReadFd, int stopEventFd) {
+    static_assert(kChunkBytes == 960 && (kChunkBytes % 4) == 0, "PCM chunk must be 960 bytes (4-byte stereo aligned)");
     setpriority(PRIO_PROCESS, 0, -16);
 
     alignas(int16_t) uint8_t chunkBuf[kChunkBytes];
     size_t carryBytes = 0;
+
+    // Drain stale pipe backlog accumulated during route-settle + Oboe open (~290-340 ms).
+    // Read through the same chunkBuf/carryBytes accumulator so 960-byte chunk boundaries
+    // and 4-byte stereo frame alignment (L/R channels) are strictly preserved.
+    constexpr size_t kMaxStartupDrainChunks = 128; // ~640 ms safety cap
+    size_t drainedChunks = 0;
+    while (workerRunning_.load(std::memory_order_acquire) && drainedChunks < kMaxStartupDrainChunks) {
+        const ssize_t n = ::read(
+            pipeReadFd,
+            chunkBuf + carryBytes,
+            kChunkBytes - carryBytes);
+        if (n > 0) {
+            carryBytes += static_cast<size_t>(n);
+            if (carryBytes == kChunkBytes) {
+                carryBytes = 0;
+                drainedChunks += 1;
+            }
+            continue;
+        }
+        if (n == 0) {
+            __android_log_print(ANDROID_LOG_INFO, kTag, "PCM pipe reached EOF during startup drain");
+            pipeEnded_.store(true, std::memory_order_release);
+            workerRunning_.store(false, std::memory_order_release);
+            return;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            break;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        __android_log_print(ANDROID_LOG_WARN, kTag, "PCM pipe read error during startup drain: errno=%d", errno);
+        pipeEnded_.store(true, std::memory_order_release);
+        workerRunning_.store(false, std::memory_order_release);
+        return;
+    }
+    if (drainedChunks > 0 || carryBytes > 0) {
+        __android_log_print(
+            ANDROID_LOG_INFO,
+            kTag,
+            "Startup pipe drain: discarded %zu chunks (%zu bytes, ~%zu ms, carry=%zu B)",
+            drainedChunks,
+            drainedChunks * kChunkBytes,
+            drainedChunks * 5,
+            carryBytes);
+    }
 
     struct pollfd fds[2];
     fds[0].fd = pipeReadFd;

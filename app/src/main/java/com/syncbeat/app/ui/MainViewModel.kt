@@ -10,7 +10,10 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.drawable.toBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.syncbeat.app.BuildConfig
@@ -25,12 +28,14 @@ import com.syncbeat.app.service.SessionMode
 import com.syncbeat.app.service.ShizukuStatus
 import com.syncbeat.app.service.SyncBeatService
 import com.syncbeat.app.shizuku.TargetApps
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -39,6 +44,18 @@ data class TargetAppState(
     val packageName: String,
     val isSelected: Boolean,
     val isInstalled: Boolean,
+)
+
+data class InstalledAppOption(
+    val displayName: String,
+    val packageName: String,
+    val icon: ImageBitmap?,
+)
+
+data class AllowlistCatalogState(
+    val isLoading: Boolean = false,
+    val apps: List<InstalledAppOption> = emptyList(),
+    val pinnedPackages: Set<String> = emptySet(),
 )
 
 data class MainUiState(
@@ -121,17 +138,25 @@ data class MainUiState(
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val prefs = SyncBeatPrefs(application)
+    private val ownPackage = application.packageName
+    private val iconCacheLock = Any()
+    private val iconCache = HashMap<String, ImageBitmap?>()
+
     private var boundService: SyncBeatService? = null
     private var serviceStateJob: Job? = null
+    private var allowlistLoadJob: Job? = null
     private var isServiceBound = false
     private var lastUiVisible = false
+
+    private val _allowlistCatalog = MutableStateFlow(AllowlistCatalogState())
+    val allowlistCatalog: StateFlow<AllowlistCatalogState> = _allowlistCatalog.asStateFlow()
 
     private val _uiState = MutableStateFlow(
         MainUiState(
             deviceRole = prefs.deviceRole,
             manualHostIp = prefs.manualHostIp,
             manualOffsetMs = prefs.manualOffsetMs,
-            targetApps = loadTargetApps(),
+            targetApps = loadSelectedTargetApps(prefs.allowedPackages),
             localLanIp = runCatching { NetworkUtils.getLocalLanIpv4(application) }.getOrNull(),
             wifiGatewayIp = runCatching { NetworkUtils.getWifiGatewayIpv4(application) }.getOrNull(),
             batteryUnrestricted = checkBatteryUnrestricted(),
@@ -215,7 +240,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             service.onUiVisibilityChanged(lastUiVisible)
             if (service.state.value.deviceRole == DeviceRole.HOST) {
-                service.refreshShizukuState()
+                service.refreshShizukuState(forceLog = false)
             }
         }
 
@@ -228,7 +253,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         bindToService()
-        refreshEnvironmentState()
+        refreshEnvironmentState(forceShizukuLog = false)
     }
 
     private fun bindToService() {
@@ -241,11 +266,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         lastUiVisible = visible
         boundService?.onUiVisibilityChanged(visible)
         if (visible) {
-            refreshEnvironmentState()
+            refreshEnvironmentState(forceShizukuLog = false)
         }
     }
 
-    fun refreshEnvironmentState() {
+    fun refreshEnvironmentState(forceShizukuLog: Boolean = false) {
         val app = getApplication<Application>()
         val batteryUnrestricted = checkBatteryUnrestricted()
         val notificationsGranted = checkNotificationsGranted()
@@ -258,22 +283,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 notificationsGranted = notificationsGranted,
                 localLanIp = lanIp,
                 wifiGatewayIp = gatewayIp,
-                targetApps = if (currentRole == DeviceRole.HOST) loadTargetApps(previous = it.targetApps) else it.targetApps,
+                targetApps = if (currentRole == DeviceRole.HOST) {
+                    loadSelectedTargetApps(prefs.allowedPackages)
+                } else {
+                    it.targetApps
+                },
             )
         }
         boundService?.refreshNetworkInfo()
         if (currentRole == DeviceRole.HOST) {
-            boundService?.refreshShizukuState()
+            boundService?.refreshShizukuState(forceLog = forceShizukuLog)
         }
     }
 
     fun refreshNetwork() {
-        refreshEnvironmentState()
+        refreshEnvironmentState(forceShizukuLog = false)
         boundService?.restartPairingDiscovery()
     }
 
     fun refreshShizukuState() {
-        refreshEnvironmentState()
+        refreshEnvironmentState(forceShizukuLog = true)
     }
 
     fun requestShizukuPermission() {
@@ -286,12 +315,61 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val service = boundService
         if (service != null) {
             if (service.setDeviceRole(role)) {
-                _uiState.update { it.copy(deviceRole = role) }
+                _uiState.update {
+                    it.copy(
+                        deviceRole = role,
+                        targetApps = if (role == DeviceRole.HOST) loadSelectedTargetApps(prefs.allowedPackages) else it.targetApps,
+                    )
+                }
             }
         } else {
             prefs.deviceRole = role
-            _uiState.update { it.copy(deviceRole = role) }
+            _uiState.update {
+                it.copy(
+                    deviceRole = role,
+                    targetApps = if (role == DeviceRole.HOST) loadSelectedTargetApps(prefs.allowedPackages) else it.targetApps,
+                )
+            }
         }
+    }
+
+    fun openAllowlistManager() {
+        if (_uiState.value.deviceRole != DeviceRole.HOST) return
+        val pinned = prefs.allowedPackages
+        _allowlistCatalog.update { it.copy(isLoading = true, pinnedPackages = pinned) }
+        allowlistLoadJob?.cancel()
+        allowlistLoadJob = viewModelScope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                queryLaunchableApps(pinned)
+            }
+            _allowlistCatalog.value = AllowlistCatalogState(
+                isLoading = false,
+                apps = loaded,
+                pinnedPackages = pinned,
+            )
+            // Keep selected chips' names/install flags fresh after loading full package metadata.
+            _uiState.update { it.copy(targetApps = loadSelectedTargetApps(prefs.allowedPackages)) }
+        }
+    }
+
+    fun setPackageAllowed(packageName: String, allowed: Boolean) {
+        val s = _uiState.value
+        if (s.isCapturing || s.isBusyStarting) return
+        if (isSelfPackage(packageName)) return
+
+        val updated = prefs.allowedPackages.toMutableSet()
+        if (allowed) {
+            updated.add(packageName)
+        } else {
+            updated.remove(packageName)
+        }
+        prefs.allowedPackages = updated
+        _uiState.update { it.copy(targetApps = loadSelectedTargetApps(updated)) }
+    }
+
+    fun toggleApp(packageName: String) {
+        val currentlySelected = packageName in prefs.allowedPackages
+        setPackageAllowed(packageName, !currentlySelected)
     }
 
     fun setManualHostIp(value: String) {
@@ -356,18 +434,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         boundService?.appendAppLog(message)
     }
 
-    fun toggleApp(packageName: String) {
-        val s = _uiState.value
-        if (s.isCapturing || s.isBusyStarting) return
-        _uiState.update { state ->
-            state.copy(
-                targetApps = state.targetApps.map { app ->
-                    if (app.packageName == packageName) app.copy(isSelected = !app.isSelected) else app
-                },
-            )
-        }
-    }
-
     fun startCapture() {
         val s = _uiState.value
         if (s.deviceRole != DeviceRole.HOST) return
@@ -375,9 +441,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             logEvent("Start blocked: Shizuku status is ${s.shizukuStatus.label}")
             return
         }
-        val packages = s.targetApps.filter { it.isSelected }.map { it.packageName }.toTypedArray()
+        val packages = s.targetApps
+            .filter { it.isSelected && !isSelfPackage(it.packageName) }
+            .map { it.packageName }
+            .toTypedArray()
         if (packages.isEmpty()) {
-            logEvent("Start blocked: no target apps checked")
+            logEvent("Start blocked: no target apps selected")
             return
         }
         if (s.isCapturing || s.isBusyStarting) return
@@ -408,17 +477,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun buildCopyableReport(): String {
         val s = _uiState.value
         return buildString {
-            appendLine("=== SyncBeat Phase 4 Diagnostics ===")
+            appendLine("=== SyncBeat v${BuildConfig.VERSION_NAME} (Phase 1–5 Complete) Diagnostics ===")
             appendLine("App: com.syncbeat.app v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})")
             appendLine("Role: ${s.deviceRole.name}")
             appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE}, SDK ${Build.VERSION.SDK_INT})")
             appendLine("Build: ${Build.DISPLAY}")
             if (s.deviceRole == DeviceRole.HOST) {
                 appendLine("Shizuku: ${s.shizukuStatus.label} (uid=${s.shizukuUid ?: "n/a"}, userService=${s.userServiceConnected})")
-                val targets = s.targetApps.joinToString { app ->
-                    "${app.displayName}[selected=${app.isSelected},installed=${app.isInstalled}]"
+                val allowlist = if (s.targetApps.isEmpty()) {
+                    "(empty)"
+                } else {
+                    s.targetApps.joinToString { app ->
+                        "${app.displayName}[${app.packageName},installed=${app.isInstalled}]"
+                    }
                 }
-                appendLine("Targets: $targets")
+                appendLine("Allowlist: $allowlist (selfExcluded=$ownPackage)")
             } else {
                 appendLine("Shizuku: n/a (Client mode)")
             }
@@ -501,6 +574,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        allowlistLoadJob?.cancel()
+        allowlistLoadJob = null
         serviceStateJob?.cancel()
         serviceStateJob = null
         boundService = null
@@ -511,6 +586,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         super.onCleared()
     }
+
+    private fun isSelfPackage(pkg: String): Boolean =
+        pkg == TargetApps.SELF_PACKAGE || pkg == ownPackage
 
     private fun checkBatteryUnrestricted(): Boolean {
         val app = getApplication<Application>()
@@ -526,24 +604,78 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         ) == PackageManager.PERMISSION_GRANTED
     }
 
-    private fun loadTargetApps(previous: List<TargetAppState> = emptyList()): List<TargetAppState> {
+    private fun loadSelectedTargetApps(selectedPackages: Set<String>): List<TargetAppState> {
         val pm = getApplication<Application>().packageManager
-        val previousSelection = previous.associateBy({ it.packageName }, { it.isSelected })
-        return TargetApps.defaults.map { app ->
-            val installed = try {
-                pm.getApplicationInfo(app.packageName, PackageManager.ApplicationInfoFlags.of(0L))
-                true
-            } catch (_: PackageManager.NameNotFoundException) {
-                false
-            } catch (_: Throwable) {
-                false
+        val catalogLabels = _allowlistCatalog.value.apps.associateBy({ it.packageName }, { it.displayName })
+        return selectedPackages
+            .filter { it.isNotBlank() && !isSelfPackage(it) }
+            .map { pkg ->
+                var installed = false
+                var resolvedLabel: String? = null
+                try {
+                    val info = pm.getApplicationInfo(pkg, PackageManager.ApplicationInfoFlags.of(0L))
+                    installed = true
+                    resolvedLabel = pm.getApplicationLabel(info)?.toString()?.takeIf { it.isNotBlank() }
+                } catch (_: PackageManager.NameNotFoundException) {
+                    installed = false
+                } catch (_: Throwable) {
+                    installed = false
+                }
+                TargetAppState(
+                    displayName = resolvedLabel
+                        ?: catalogLabels[pkg]
+                        ?: TargetApps.defaultDisplayName(pkg)
+                        ?: pkg,
+                    packageName = pkg,
+                    isSelected = true,
+                    isInstalled = installed,
+                )
             }
-            TargetAppState(
-                displayName = app.displayName,
-                packageName = app.packageName,
-                isSelected = previousSelection[app.packageName] ?: true,
-                isInstalled = installed,
+            .sortedWith(compareBy({ it.displayName.lowercase(Locale.ROOT) }, { it.packageName }))
+    }
+
+    private fun queryLaunchableApps(pinnedPackages: Set<String>): List<InstalledAppOption> {
+        val pm = getApplication<Application>().packageManager
+        val launchIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val resolveInfos = runCatching {
+            pm.queryIntentActivities(launchIntent, PackageManager.ResolveInfoFlags.of(0L))
+        }.getOrDefault(emptyList())
+
+        val uniqueByPkg = LinkedHashMap<String, InstalledAppOption>()
+        for (ri in resolveInfos) {
+            val pkg = ri.activityInfo?.packageName?.trim().orEmpty()
+            if (pkg.isEmpty() || isSelfPackage(pkg) || uniqueByPkg.containsKey(pkg)) continue
+
+            val label = runCatching {
+                ri.loadLabel(pm)?.toString()?.takeIf { it.isNotBlank() }
+            }.getOrNull() ?: TargetApps.defaultDisplayName(pkg) ?: pkg
+
+            val icon = synchronized(iconCacheLock) {
+                if (iconCache.containsKey(pkg)) {
+                    iconCache[pkg]
+                } else {
+                    val loaded = runCatching {
+                        ri.loadIcon(pm).toBitmap(width = APP_ICON_PX, height = APP_ICON_PX).asImageBitmap()
+                    }.getOrNull()
+                    iconCache[pkg] = loaded
+                    loaded
+                }
+            }
+            uniqueByPkg[pkg] = InstalledAppOption(
+                displayName = label,
+                packageName = pkg,
+                icon = icon,
             )
         }
+
+        return uniqueByPkg.values.sortedWith(
+            compareByDescending<InstalledAppOption> { it.packageName in pinnedPackages }
+                .thenBy { it.displayName.lowercase(Locale.ROOT) }
+                .thenBy { it.packageName },
+        )
+    }
+
+    companion object {
+        private const val APP_ICON_PX = 96
     }
 }

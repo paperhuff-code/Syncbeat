@@ -167,10 +167,9 @@ public:
     static constexpr size_t kLockMinSamples = 6;
     static constexpr int64_t kMaxValidRttNs = 500000000LL; // 500 ms
     static constexpr int64_t kStepSnapOffsetNs = 50000000LL; // 50 ms
-    static constexpr uint64_t kMinSkewSpanNs = 1000000000ULL; // 1 s
-    static constexpr uint64_t kSmoothSkewSpanNs = 2000000000ULL; // 2 s
+    static constexpr uint64_t kMinSkewSpanNs = 5000000000ULL; // 5 s
     static constexpr double kMaxSkewPpm = 500.0;
-    static constexpr double kSkewEmaAlpha = 0.1;
+    static constexpr double kSkewEmaAlpha = 0.03;
     static constexpr double kOffsetSmoothAlpha = 0.25;
     static constexpr int64_t kMaxExtrapolationCorrectionNs = 5000000LL; // ±5 ms safety clamp
     static constexpr int64_t kMaxExtrapolationAgeNs = 10000000000LL; // 10 s
@@ -425,11 +424,7 @@ private:
             }
             if (den > 1.0) {
                 const double rawSkew = std::clamp(num / den, -kMaxSkewPpm * 1e-6, kMaxSkewPpm * 1e-6);
-                if (spanNs >= kSmoothSkewSpanNs) {
-                    smoothedSkewRatio_ += kSkewEmaAlpha * (rawSkew - smoothedSkewRatio_);
-                } else {
-                    smoothedSkewRatio_ = rawSkew;
-                }
+                smoothedSkewRatio_ += kSkewEmaAlpha * (rawSkew - smoothedSkewRatio_);
             }
         }
 

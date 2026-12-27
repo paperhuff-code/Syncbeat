@@ -1,14 +1,19 @@
 package com.syncbeat.app.ui
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -32,8 +37,13 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.InputChip
+import androidx.compose.material3.InputChipDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -54,6 +64,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -63,15 +74,21 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.syncbeat.app.BuildConfig
+import com.syncbeat.app.R
 import com.syncbeat.app.data.DeviceRole
 import com.syncbeat.app.data.SyncBeatPrefs
 import com.syncbeat.app.net.DiscoveredHost
@@ -95,16 +112,33 @@ fun MainScreen(
     onEnsureNotificationPrompt: () -> Unit,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val allowlistCatalog by viewModel.allowlistCatalog.collectAsStateWithLifecycle()
     val clipboard = LocalClipboardManager.current
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     var copiedRecently by remember { mutableStateOf(false) }
+    var showAllowlistDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(copiedRecently) {
         if (copiedRecently) {
             delay(2_000L)
             copiedRecently = false
         }
+    }
+
+    LaunchedEffect(state.isCapturing, state.isBusyStarting) {
+        if (state.isCapturing || state.isBusyStarting) {
+            showAllowlistDialog = false
+        }
+    }
+
+    if (showAllowlistDialog && state.deviceRole == DeviceRole.HOST) {
+        AllowlistDialog(
+            catalog = allowlistCatalog,
+            selectedApps = state.targetApps,
+            onSetAllowed = viewModel::setPackageAllowed,
+            onDismiss = { showAllowlistDialog = false },
+        )
     }
 
     Scaffold(
@@ -155,7 +189,11 @@ fun MainScreen(
                 TargetAppsCard(
                     apps = state.targetApps,
                     enabled = !state.isCapturing && !state.isBusyStarting,
-                    onToggleApp = viewModel::toggleApp,
+                    onRemoveApp = viewModel::toggleApp,
+                    onManageAllowlist = {
+                        viewModel.openAllowlistManager()
+                        showAllowlistDialog = true
+                    },
                 )
 
                 TestBeatCard(
@@ -242,7 +280,7 @@ private fun HeaderSection() {
             color = MaterialTheme.colorScheme.onBackground,
         )
         Text(
-            text = "Phase 4 · Clock Sync & Micro-Resampling · v${BuildConfig.VERSION_NAME}",
+            text = "v${BuildConfig.VERSION_NAME}",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -783,11 +821,13 @@ private fun PowerAndPermissionsCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 private fun TargetAppsCard(
     apps: List<TargetAppState>,
     enabled: Boolean,
-    onToggleApp: (String) -> Unit,
+    onRemoveApp: (String) -> Unit,
+    onManageAllowlist: () -> Unit,
 ) {
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -796,56 +836,288 @@ private fun TargetAppsCard(
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Target Apps",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                StatusBadge(
+                    text = "${apps.size} selected",
+                    color = if (apps.isNotEmpty()) StatusGreen else StatusAmber,
+                )
+            }
+
             Text(
-                text = "Target Apps",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
-            )
-            Text(
-                text = "Matched via RULE_MATCH_UID + USAGE_MEDIA",
+                text = "Matched via RULE_MATCH_UID + USAGE_MEDIA (SyncBeat excluded)",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            Spacer(modifier = Modifier.height(4.dp))
-            for (app in apps) {
+
+            if (apps.isEmpty()) {
+                Text(
+                    text = "No apps selected. Tap Manage Allowlist to pick installed apps.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = StatusAmber,
+                )
+            } else {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    for (app in apps) {
+                        val chipTint = if (app.isInstalled) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            StatusAmber
+                        }
+                        InputChip(
+                            selected = true,
+                            enabled = enabled,
+                            onClick = { if (enabled) onRemoveApp(app.packageName) },
+                            label = {
+                                Text(
+                                    text = if (app.isInstalled) app.displayName else "${app.displayName} (missing)",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
+                            trailingIcon = {
+                                Icon(
+                                    painter = painterResource(id = R.drawable.ic_close),
+                                    contentDescription = "Remove ${app.displayName}",
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            },
+                            colors = InputChipDefaults.inputChipColors(
+                                selectedContainerColor = chipTint.copy(alpha = 0.16f),
+                                selectedLabelColor = if (app.isInstalled) MaterialTheme.colorScheme.onSurface else StatusAmber,
+                                selectedTrailingIconColor = chipTint,
+                            ),
+                        )
+                    }
+                }
+            }
+
+            OutlinedButton(
+                onClick = onManageAllowlist,
+                enabled = enabled,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(text = "Manage Allowlist")
+            }
+
+            if (!enabled) {
+                Text(
+                    text = "Stop Capture to edit the allowlist.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = StatusAmber,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AllowlistDialog(
+    catalog: AllowlistCatalogState,
+    selectedApps: List<TargetAppState>,
+    onSetAllowed: (String, Boolean) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val selectedSet = remember(selectedApps) { selectedApps.map { it.packageName }.toSet() }
+    var searchQuery by remember { mutableStateOf("") }
+    val filteredApps = remember(catalog.apps, searchQuery) {
+        val query = searchQuery.trim()
+        if (query.isEmpty()) {
+            catalog.apps
+        } else {
+            catalog.apps.filter { app ->
+                app.displayName.contains(query, ignoreCase = true) ||
+                    app.packageName.contains(query, ignoreCase = true)
+            }
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 6.dp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(0.86f)
+                .padding(horizontal = 16.dp, vertical = 24.dp),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable(enabled = enabled) { onToggleApp(app.packageName) }
-                        .padding(vertical = 4.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Checkbox(
-                        checked = app.isSelected,
-                        onCheckedChange = { if (enabled) onToggleApp(app.packageName) },
-                        enabled = enabled,
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Column(modifier = Modifier.weight(1f)) {
+                    Column {
                         Text(
-                            text = app.displayName,
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = if (enabled) {
-                                MaterialTheme.colorScheme.onSurface
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
+                            text = "Manage Allowlist",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.SemiBold,
                         )
                         Text(
-                            text = app.packageName,
-                            style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontFamily.Monospace,
+                            text = "${selectedSet.size} selected · selected apps pinned at top",
+                            style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    Text(
-                        text = if (app.isInstalled) "Installed" else "Not found",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (app.isInstalled) StatusGreen else StatusAmber,
-                    )
+                    Button(onClick = onDismiss) {
+                        Text(text = "Done")
+                    }
+                }
+
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    placeholder = { Text(text = "Search app name or package") },
+                    singleLine = true,
+                    leadingIcon = {
+                        Icon(
+                            painter = painterResource(id = R.drawable.ic_search),
+                            contentDescription = "Search",
+                            modifier = Modifier.size(20.dp),
+                        )
+                    },
+                    trailingIcon = {
+                        if (searchQuery.isNotEmpty()) {
+                            IconButton(onClick = { searchQuery = "" }) {
+                                Icon(
+                                    painter = painterResource(id = R.drawable.ic_close),
+                                    contentDescription = "Clear search",
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                when {
+                    catalog.isLoading && catalog.apps.isEmpty() -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                CircularProgressIndicator()
+                                Text(
+                                    text = "Loading installed apps...",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+
+                    filteredApps.isEmpty() -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "No matching launchable apps found.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+
+                    else -> {
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            items(items = filteredApps, key = { it.packageName }) { app ->
+                                val isSelected = app.packageName in selectedSet
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable { onSetAllowed(app.packageName, !isSelected) }
+                                        .padding(horizontal = 4.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    if (app.icon != null) {
+                                        Image(
+                                            bitmap = app.icon,
+                                            contentDescription = app.displayName,
+                                            contentScale = ContentScale.Fit,
+                                            modifier = Modifier
+                                                .size(40.dp)
+                                                .clip(RoundedCornerShape(8.dp)),
+                                        )
+                                    } else {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(40.dp)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(MaterialTheme.colorScheme.surfaceVariant),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Text(
+                                                text = app.displayName.firstOrNull()?.uppercaseChar()?.toString() ?: "?",
+                                                style = MaterialTheme.typography.titleMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    }
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = app.displayName,
+                                            style = MaterialTheme.typography.bodyLarge,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                        )
+                                        Text(
+                                            text = app.packageName,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontFamily = FontFamily.Monospace,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    Checkbox(
+                                        checked = isSelected,
+                                        onCheckedChange = { checked -> onSetAllowed(app.packageName, checked) },
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1492,10 +1764,11 @@ private fun DiagnosticsLogCard(
     onClear: () -> Unit,
     onCopy: () -> Unit,
 ) {
+    var expanded by rememberSaveable { mutableStateOf(false) }
     val listState = rememberLazyListState()
 
-    LaunchedEffect(logs.size) {
-        if (logs.isNotEmpty()) {
+    LaunchedEffect(logs.size, expanded) {
+        if (expanded && logs.isNotEmpty()) {
             listState.animateScrollToItem(logs.lastIndex)
         }
     }
@@ -1514,61 +1787,103 @@ private fun DiagnosticsLogCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = "Diagnostics Log",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    TextButton(onClick = onClear) {
-                        Text(text = "Clear")
-                    }
-                    Button(onClick = onCopy) {
-                        Text(text = if (copiedRecently) "Copied!" else "Copy Log")
-                    }
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { expanded = !expanded }
+                        .padding(vertical = 8.dp, horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        painter = painterResource(
+                            id = if (expanded) R.drawable.ic_chevron_up else R.drawable.ic_chevron_down,
+                        ),
+                        contentDescription = if (expanded) "Collapse diagnostics log" else "Expand diagnostics log",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Text(
+                        text = "Diagnostics Log",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "(${logs.size})",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Button(onClick = onCopy) {
+                    Text(text = if (copiedRecently) "Copied!" else "Copy Log")
                 }
             }
 
-            SelectionContainer {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(300.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(Color(0xFF0A0C10))
-                        .border(1.dp, Color(0xFF222634), RoundedCornerShape(10.dp))
-                        .padding(10.dp),
-                ) {
-                    if (logs.isEmpty()) {
+            AnimatedVisibility(visible = expanded) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         Text(
-                            text = "No log entries yet.",
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 11.sp,
+                            text = "Monotonic timeline (no wall-clock timestamps)",
+                            style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                    } else {
-                        LazyColumn(
-                            state = listState,
-                            verticalArrangement = Arrangement.spacedBy(3.dp),
-                            modifier = Modifier.fillMaxSize(),
+                        TextButton(onClick = onClear) {
+                            Text(text = "Clear")
+                        }
+                    }
+
+                    SelectionContainer {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(300.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color(0xFF0A0C10))
+                                .border(1.dp, Color(0xFF222634), RoundedCornerShape(10.dp))
+                                .padding(10.dp),
                         ) {
-                            items(logs) { line ->
+                            if (logs.isEmpty()) {
                                 Text(
-                                    text = line,
+                                    text = "No log entries yet.",
                                     fontFamily = FontFamily.Monospace,
                                     fontSize = 11.sp,
-                                    lineHeight = 14.sp,
-                                    color = when {
-                                        "ERROR" in line || "FAILED" in line -> Color(0xFFFCA5A5)
-                                        "WARN" in line -> Color(0xFFFCD34D)
-                                        "Host stats:" in line ||
-                                            "Client stats:" in line ||
-                                            "ClockSync" in line ||
-                                            "Oboe stats:" in line ||
-                                            "Pipe writer:" in line -> Color(0xFF86EFAC)
-                                        else -> Color(0xFFD1D5DB)
-                                    },
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
+                            } else {
+                                LazyColumn(
+                                    state = listState,
+                                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                                    modifier = Modifier.fillMaxSize(),
+                                ) {
+                                    items(logs) { line ->
+                                        Text(
+                                            text = line,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 11.sp,
+                                            lineHeight = 14.sp,
+                                            color = when {
+                                                "ERROR" in line || "FAILED" in line -> Color(0xFFFCA5A5)
+                                                "WARN" in line -> Color(0xFFFCD34D)
+                                                "Auto-stopped:" in line -> Color(0xFFFCD34D)
+                                                "Host stats:" in line ||
+                                                    "Client stats:" in line ||
+                                                    "ClockSync" in line ||
+                                                    "Oboe stats:" in line ||
+                                                    "Pipe writer:" in line -> Color(0xFF86EFAC)
+                                                else -> Color(0xFFD1D5DB)
+                                            },
+                                        )
+                                    }
+                                }
                             }
                         }
                     }

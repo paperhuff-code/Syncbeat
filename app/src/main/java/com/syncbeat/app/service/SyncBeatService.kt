@@ -11,6 +11,9 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
@@ -19,7 +22,9 @@ import android.net.NetworkRequest
 import android.net.wifi.WifiManager
 import android.os.Binder
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.util.Log
@@ -42,6 +47,7 @@ import com.syncbeat.app.net.NsdHelper
 import com.syncbeat.app.shizuku.AudioCaptureUserService
 import com.syncbeat.app.shizuku.IAudioCaptureCallback
 import com.syncbeat.app.shizuku.IAudioCaptureService
+import com.syncbeat.app.shizuku.TargetApps
 import com.syncbeat.app.ui.DiagnosticsLog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -197,12 +203,30 @@ class SyncBeatService : Service() {
     @Volatile
     private var networkCallbackRegistered = false
 
+    @Volatile
+    private var audioDeviceCallbackRegistered = false
+
+    @Volatile
+    private var externalOutputMonitorGen: Long = -1L
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val audioDeviceLock = Any()
+    private val knownExternalOutputIds = mutableSetOf<Int>()
+    private val externalOutputAbortTriggered = AtomicBoolean(false)
+
+    @Volatile
+    private var lastLoggedShizukuKey: String? = null
+
+    @Volatile
+    private var lastBinderReceivedLogged = false
+
     private var telemetryJob: Job? = null
     private var clientSyncTelemetryJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private var connectivityManager: ConnectivityManager? = null
+    private var audioManager: AudioManager? = null
 
     private lateinit var prefs: SyncBeatPrefs
     private lateinit var userServiceArgs: Shizuku.UserServiceArgs
@@ -212,6 +236,34 @@ class SyncBeatService : Service() {
 
     private val _state = MutableStateFlow(ServiceSessionState())
     val state: StateFlow<ServiceSessionState> = _state.asStateFlow()
+
+    private val audioDeviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
+            val newDevice = synchronized(audioDeviceLock) {
+                if (!audioDeviceCallbackRegistered) return
+                var matched: AudioDeviceInfo? = null
+                for (device in addedDevices) {
+                    if (device.isSink && isExternalOutputType(device.type) && device.id !in knownExternalOutputIds) {
+                        knownExternalOutputIds.add(device.id)
+                        if (matched == null) {
+                            matched = device
+                        }
+                    }
+                }
+                matched
+            } ?: return
+
+            triggerExternalOutputAutoStop(describeAudioDevice(newDevice))
+        }
+
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+            synchronized(audioDeviceLock) {
+                for (device in removedDevices) {
+                    knownExternalOutputIds.remove(device.id)
+                }
+            }
+        }
+    }
 
     private val wifiNetworkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
@@ -229,12 +281,17 @@ class SyncBeatService : Service() {
 
     private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
         if (_state.value.deviceRole != DeviceRole.HOST) return@OnBinderReceivedListener
-        appendAppLog("Shizuku binder received")
-        refreshShizukuState()
+        if (!lastBinderReceivedLogged) {
+            lastBinderReceivedLogged = true
+            appendAppLog("Shizuku binder received")
+        }
+        refreshShizukuState(forceLog = false)
     }
 
     private val binderDeadListener = Shizuku.OnBinderDeadListener {
         if (_state.value.deviceRole != DeviceRole.HOST) return@OnBinderDeadListener
+        lastBinderReceivedLogged = false
+        lastLoggedShizukuKey = null
         appendAppLog("Shizuku binder died")
         captureService = null
         userServiceBound.set(false)
@@ -409,6 +466,7 @@ class SyncBeatService : Service() {
         )
 
         connectivityManager = getSystemService(ConnectivityManager::class.java)
+        audioManager = getSystemService(AudioManager::class.java)
         registerWifiCallback()
 
         createNotificationChannel()
@@ -428,7 +486,7 @@ class SyncBeatService : Service() {
 
         if (initialRole == DeviceRole.HOST) {
             registerShizukuListeners()
-            refreshShizukuState()
+            refreshShizukuState(forceLog = false)
         } else {
             appendAppLog("Client mode active: Shizuku skipped")
         }
@@ -441,7 +499,9 @@ class SyncBeatService : Service() {
         when (intent?.action) {
             ACTION_START_CAPTURE -> {
                 val packages = intent.getStringArrayExtra(EXTRA_PACKAGE_NAMES)
-                    ?.filter { it.isNotBlank() }
+                    ?.map { it.trim() }
+                    ?.filter { it.isNotEmpty() && it != TargetApps.SELF_PACKAGE && it != packageName }
+                    ?.distinct()
                     ?.toTypedArray()
                     ?: emptyArray()
                 // Promote synchronously so Android 14/15 never throws ForegroundServiceDidNotStartInTimeException.
@@ -502,6 +562,7 @@ class SyncBeatService : Service() {
     override fun onDestroy() {
         isTearingDown.set(true)
         teardownSynchronously(reason = "Service destroyed")
+        unregisterExternalOutputMonitor()
         unregisterWifiCallback()
         unbindUserServiceSafely()
         unregisterShizukuListeners()
@@ -560,8 +621,10 @@ class SyncBeatService : Service() {
         appendAppLog("Switched role to ${newRole.name}")
         if (newRole == DeviceRole.HOST) {
             registerShizukuListeners()
-            refreshShizukuState()
+            refreshShizukuState(forceLog = false)
         } else {
+            lastBinderReceivedLogged = false
+            lastLoggedShizukuKey = null
             unregisterShizukuListeners()
             unbindUserServiceSafely()
         }
@@ -641,15 +704,22 @@ class SyncBeatService : Service() {
     }
 
     fun clearLog() {
+        lastLoggedShizukuKey = null
+        lastBinderReceivedLogged = false
         _state.update { it.copy(logs = diagnosticsLog.clear()) }
         appendAppLog("Log cleared")
     }
 
-    fun refreshShizukuState() {
+    fun refreshShizukuState(forceLog: Boolean = false) {
         if (_state.value.deviceRole != DeviceRole.HOST) return
 
         val alive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
         if (!alive) {
+            val statusKey = "${ShizukuStatus.NOT_RUNNING.name}:-1"
+            if (forceLog || statusKey != lastLoggedShizukuKey) {
+                lastLoggedShizukuKey = statusKey
+                appendAppLog("Shizuku status: ${ShizukuStatus.NOT_RUNNING.label}")
+            }
             _state.update {
                 it.copy(
                     shizukuStatus = ShizukuStatus.NOT_RUNNING,
@@ -687,7 +757,11 @@ class SyncBeatService : Service() {
         }
 
         val status = if (granted) ShizukuStatus.READY else ShizukuStatus.PERMISSION_NEEDED
-        appendAppLog("Shizuku status: ${status.label} (uid=${uid ?: "?"})")
+        val statusKey = "${status.name}:${uid ?: -1}"
+        if (forceLog || statusKey != lastLoggedShizukuKey) {
+            lastLoggedShizukuKey = statusKey
+            appendAppLog("Shizuku status: ${status.label} (uid=${uid ?: "?"})")
+        }
         _state.update {
             it.copy(
                 shizukuStatus = status,
@@ -702,7 +776,7 @@ class SyncBeatService : Service() {
         val alive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
         if (!alive) {
             appendAppLog("Cannot request permission: Shizuku is not running")
-            refreshShizukuState()
+            refreshShizukuState(forceLog = true)
             return
         }
         if (Shizuku.isPreV11()) {
@@ -712,7 +786,7 @@ class SyncBeatService : Service() {
         try {
             if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
                 appendAppLog("Shizuku permission already granted")
-                refreshShizukuState()
+                refreshShizukuState(forceLog = true)
                 return
             }
             if (Shizuku.shouldShowRequestPermissionRationale()) {
@@ -938,7 +1012,12 @@ class SyncBeatService : Service() {
             appendAppLog("Start capture ignored in Client mode")
             return
         }
-        if (packages.isEmpty()) {
+        val sanitizedPackages = packages
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && it != TargetApps.SELF_PACKAGE && it != packageName }
+            .distinct()
+            .toTypedArray()
+        if (sanitizedPackages.isEmpty()) {
             appendAppLog("Start blocked: no target apps selected")
             stopHostAudioSession(
                 reason = "No target apps selected",
@@ -949,7 +1028,7 @@ class SyncBeatService : Service() {
             return
         }
 
-        refreshShizukuState()
+        refreshShizukuState(forceLog = false)
         if (_state.value.shizukuStatus != ShizukuStatus.READY) {
             appendAppLog("Start blocked: Shizuku status is ${_state.value.shizukuStatus.label}")
             stopHostAudioSession(
@@ -970,6 +1049,7 @@ class SyncBeatService : Service() {
 
         stopNativeQuietly()
         acquireSessionLocks()
+        registerExternalOutputMonitor(gen)
 
         _state.update {
             it.copy(
@@ -997,11 +1077,11 @@ class SyncBeatService : Service() {
 
         val current = captureService
         if (current != null && runCatching { current.asBinder().pingBinder() }.getOrDefault(false)) {
-            launchPipeCapture(gen, packages)
+            launchPipeCapture(gen, sanitizedPackages)
             return
         }
 
-        pendingCapturePackages = packages
+        pendingCapturePackages = sanitizedPackages
         pendingCaptureGeneration = gen
         appendAppLog("Binding AudioCaptureUserService (daemon=false, version=${BuildConfig.VERSION_CODE})...")
         try {
@@ -1077,6 +1157,7 @@ class SyncBeatService : Service() {
                 }
 
                 if (sessionGeneration.get() != gen) {
+                    notifyUserServiceStopIfActive()
                     return@launch
                 }
 
@@ -1098,6 +1179,7 @@ class SyncBeatService : Service() {
                 delay(CAPTURE_ROUTE_SETTLE_MS)
 
                 if (sessionGeneration.get() != gen) {
+                    notifyUserServiceStopIfActive()
                     return@launch
                 }
 
@@ -1135,6 +1217,7 @@ class SyncBeatService : Service() {
 
                 if (sessionGeneration.get() != gen) {
                     NativeAudioEngine.stop()
+                    notifyUserServiceStopIfActive()
                     return@launch
                 }
 
@@ -1189,6 +1272,7 @@ class SyncBeatService : Service() {
         pendingCaptureGeneration = -1L
         telemetryJob?.cancel()
         telemetryJob = null
+        unregisterExternalOutputMonitor()
 
         val wasCapturing = _state.value.sessionMode == SessionMode.CAPTURING || _state.value.isBusyStarting
         stopNativeQuietly()
@@ -1799,6 +1883,16 @@ class SyncBeatService : Service() {
                 }
 
                 if (disconnected) {
+                    if (expectedMode == SessionMode.CAPTURING) {
+                        if (externalOutputAbortTriggered.get() || !isActive || sessionGeneration.get() != gen) {
+                            break
+                        }
+                        findNewExternalOutputDevice()?.let { dev ->
+                            triggerExternalOutputAutoStop(describeAudioDevice(dev))
+                            break
+                        }
+                    }
+
                     if ((expectedMode == SessionMode.CAPTURING || expectedMode == SessionMode.CLIENT_PLAYING) &&
                         lastError == OBOE_ERROR_DISCONNECTED &&
                         reopenAttempts < MAX_OBOE_REOPENS
@@ -1811,6 +1905,13 @@ class SyncBeatService : Service() {
                         )
                         delay(OBOE_REOPEN_BACKOFF_MS)
                         if (!isActive || sessionGeneration.get() != gen) break
+                        if (expectedMode == SessionMode.CAPTURING) {
+                            if (externalOutputAbortTriggered.get()) break
+                            findNewExternalOutputDevice()?.let { dev ->
+                                triggerExternalOutputAutoStop(describeAudioDevice(dev))
+                                break
+                            }
+                        }
 
                         val reopenCode = try {
                             NativeAudioEngine.reopenOutputStream()
@@ -1864,6 +1965,7 @@ class SyncBeatService : Service() {
         pendingCaptureGeneration = -1L
         telemetryJob?.cancel()
         telemetryJob = null
+        unregisterExternalOutputMonitor()
 
         val wasActive = _state.value.sessionMode != SessionMode.IDLE || _state.value.isBusyStarting
         currentHostSessionId.set(0)
@@ -1895,7 +1997,7 @@ class SyncBeatService : Service() {
             )
         }
 
-        if (wasActive) {
+        if (wasActive && !reason.startsWith("Auto-stopped:")) {
             appendAppLog("Session stopped: $reason")
         }
 
@@ -1939,6 +2041,7 @@ class SyncBeatService : Service() {
         telemetryJob = null
         clientSyncTelemetryJob?.cancel()
         clientSyncTelemetryJob = null
+        unregisterExternalOutputMonitor()
         currentHostSessionId.set(0)
         connectedClient = null
         connectedHost = null
@@ -2113,6 +2216,119 @@ class SyncBeatService : Service() {
         if (!networkCallbackRegistered) return
         networkCallbackRegistered = false
         runCatching { connectivityManager?.unregisterNetworkCallback(wifiNetworkCallback) }
+    }
+
+    private fun registerExternalOutputMonitor(gen: Long) {
+        val am = audioManager ?: return
+        externalOutputAbortTriggered.set(false)
+        externalOutputMonitorGen = gen
+        synchronized(audioDeviceLock) {
+            if (audioDeviceCallbackRegistered) {
+                runCatching { am.unregisterAudioDeviceCallback(audioDeviceCallback) }
+                audioDeviceCallbackRegistered = false
+            }
+            knownExternalOutputIds.clear()
+            // Snapshot all already-connected external sinks BEFORE registering so Android's
+            // immediate initial onAudioDevicesAdded callback never false-triggers auto-teardown.
+            val currentOutputs = runCatching { am.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }.getOrNull().orEmpty()
+            for (device in currentOutputs) {
+                if (device.isSink && isExternalOutputType(device.type)) {
+                    knownExternalOutputIds.add(device.id)
+                }
+            }
+            runCatching {
+                am.registerAudioDeviceCallback(audioDeviceCallback, mainHandler)
+                audioDeviceCallbackRegistered = true
+            }.onFailure {
+                appendAppLog("WARN: registerAudioDeviceCallback failed: ${it.message}")
+            }
+        }
+    }
+
+    private fun unregisterExternalOutputMonitor() {
+        externalOutputMonitorGen = -1L
+        val am = audioManager
+        synchronized(audioDeviceLock) {
+            if (audioDeviceCallbackRegistered) {
+                audioDeviceCallbackRegistered = false
+                if (am != null) {
+                    runCatching { am.unregisterAudioDeviceCallback(audioDeviceCallback) }
+                }
+            }
+            knownExternalOutputIds.clear()
+        }
+    }
+
+    private fun findNewExternalOutputDevice(): AudioDeviceInfo? {
+        val am = audioManager ?: return null
+        val outputs = runCatching { am.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }.getOrNull() ?: return null
+        synchronized(audioDeviceLock) {
+            if (!audioDeviceCallbackRegistered) return null
+            for (device in outputs) {
+                if (device.isSink && isExternalOutputType(device.type) && device.id !in knownExternalOutputIds) {
+                    knownExternalOutputIds.add(device.id)
+                    return device
+                }
+            }
+        }
+        return null
+    }
+
+    private fun triggerExternalOutputAutoStop(deviceLabel: String) {
+        val monitorGen = externalOutputMonitorGen
+        if (monitorGen == -1L || sessionGeneration.get() != monitorGen) return
+        if (!externalOutputAbortTriggered.compareAndSet(false, true)) return
+
+        // Synchronously supersede the active generation and cancel telemetry so any
+        // concurrent Oboe -899 reopen attempt aborts before reopening onto the new device.
+        sessionGeneration.incrementAndGet()
+        telemetryJob?.cancel()
+        telemetryJob = null
+
+        val reason = "Auto-stopped: external audio output connected ($deviceLabel)"
+        appendAppLog(reason)
+        serviceScope.launch {
+            stopHostAudioSession(
+                reason = reason,
+                stopSelfIfIdle = true,
+                notifyUserService = true,
+                notifyPeerStopped = true,
+            )
+        }
+    }
+
+    private fun isExternalOutputType(type: Int): Boolean =
+        when (type) {
+            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+            AudioDeviceInfo.TYPE_BLE_HEADSET,
+            AudioDeviceInfo.TYPE_BLE_SPEAKER,
+            AudioDeviceInfo.TYPE_USB_HEADSET,
+            AudioDeviceInfo.TYPE_USB_DEVICE,
+            AudioDeviceInfo.TYPE_WIRED_HEADSET,
+            AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+            AudioDeviceInfo.TYPE_HEARING_AID,
+            -> true
+            else -> false
+        }
+
+    private fun describeAudioDevice(device: AudioDeviceInfo): String {
+        val typeName = when (device.type) {
+            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "Bluetooth A2DP"
+            AudioDeviceInfo.TYPE_BLE_HEADSET -> "BLE Headset"
+            AudioDeviceInfo.TYPE_BLE_SPEAKER -> "BLE Speaker"
+            AudioDeviceInfo.TYPE_USB_HEADSET -> "USB Headset"
+            AudioDeviceInfo.TYPE_USB_DEVICE -> "USB Audio"
+            AudioDeviceInfo.TYPE_WIRED_HEADSET -> "Wired Headset"
+            AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> "Wired Headphones"
+            AudioDeviceInfo.TYPE_HEARING_AID -> "Hearing Aid"
+            else -> "External Output (${device.type})"
+        }
+        val product = device.productName?.toString()?.trim().orEmpty()
+        return if (product.isNotEmpty() && !product.equals(Build.MODEL, ignoreCase = true)) {
+            "$typeName · $product"
+        } else {
+            typeName
+        }
     }
 
     private fun registerShizukuListeners() {
