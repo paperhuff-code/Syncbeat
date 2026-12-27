@@ -1887,8 +1887,9 @@ class SyncBeatService : Service() {
                         if (externalOutputAbortTriggered.get() || !isActive || sessionGeneration.get() != gen) {
                             break
                         }
-                        findNewExternalOutputDevice()?.let { dev ->
-                            triggerExternalOutputAutoStop(describeAudioDevice(dev))
+                        val newDev = findNewExternalOutputDevice()
+                        if (newDev != null) {
+                            triggerExternalOutputAutoStop(describeAudioDevice(newDev))
                             break
                         }
                     }
@@ -1907,8 +1908,9 @@ class SyncBeatService : Service() {
                         if (!isActive || sessionGeneration.get() != gen) break
                         if (expectedMode == SessionMode.CAPTURING) {
                             if (externalOutputAbortTriggered.get()) break
-                            findNewExternalOutputDevice()?.let { dev ->
-                                triggerExternalOutputAutoStop(describeAudioDevice(dev))
+                            val newDev = findNewExternalOutputDevice()
+                            if (newDev != null) {
+                                triggerExternalOutputAutoStop(describeAudioDevice(newDev))
                                 break
                             }
                         }
